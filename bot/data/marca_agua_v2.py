@@ -13,8 +13,12 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # Configuración de caché
 cache_cartas = TTLCache(maxsize=100, ttl=1800)
-cache_imagenes = {}
 marca_agua_path = "marca_agua.png"
+IMAGE_URLS = [
+    "https://cdn.jsdelivr.net/gh/alaintxu/mc-ocr@main/images/accepted/{codigo}.webp",
+    # Respaldo: jsDelivr devuelve 403 de forma intermitente (rate limit)
+    "https://raw.githubusercontent.com/alaintxu/mc-ocr/main/images/accepted/{codigo}.webp",
+]
 REQUEST_TIMEOUT = (10, 60)
 PROGRESS_EVERY = 25
 FAILED_CARDS_FILE = "failed_cards.json"
@@ -26,19 +30,9 @@ def cargar_ids_existentes(path="IC_file_id_cache.json"):
             return set(json.load(f).keys())
     return set()
 
-# Cargar y guardar tarjetas con errores
-def cargar_tarjetas_fallidas(path=FAILED_CARDS_FILE):
-    """Carga el registro de tarjetas que han fallado."""
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            return {}
-    return {}
-
+# Registro de fallos de la ultima ejecucion (informativo: no bloquea reintentos)
 def guardar_tarjetas_fallidas(failed_dict, path=FAILED_CARDS_FILE):
-    """Guarda el registro de tarjetas que han fallado."""
+    """Guarda el registro de tarjetas que han fallado en la ejecucion actual."""
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(failed_dict, f, ensure_ascii=False, indent=2)
@@ -54,7 +48,7 @@ def registrar_fallo_tarjeta(codigo, error_msg, failed_dict):
     guardar_tarjetas_fallidas(failed_dict)
 
 IDS_DESCARGADOS = cargar_ids_existentes()
-TARJETAS_FALLIDAS = cargar_tarjetas_fallidas()
+TARJETAS_FALLIDAS = {}
 
 # Cargar cartas y traducciones desde archivos JSON
 def cargar_datos():
@@ -99,14 +93,29 @@ def obtener_posicion_optima(imagen, marca_agua, tipo_carta):
             x = (ancho_imagen * 1 // 4) - (ancho_marca // 2)
     return (x, y)
 
-def agregar_marca_agua(image_data, marca_agua_path, tipo_carta):
-    try:
-        imagen = Image.open(BytesIO(image_data)).convert("RGBA")
-        marca_agua = Image.open(marca_agua_path).convert("RGBA")
+_MARCA_AGUA_BASE = None
+
+
+def cargar_marca_agua_base(path):
+    """Carga la marca de agua (con transparencia aplicada) una sola vez."""
+    global _MARCA_AGUA_BASE
+    if _MARCA_AGUA_BASE is None:
+        with Image.open(path) as original:
+            marca_agua = original.convert("RGBA")
         alpha = 125
         r, g, b, a = marca_agua.split()
         a = a.point(lambda i: i * (alpha / 255))
-        marca_agua = Image.merge("RGBA", (r, g, b, a))
+        _MARCA_AGUA_BASE = Image.merge("RGBA", (r, g, b, a))
+    return _MARCA_AGUA_BASE
+
+
+def agregar_marca_agua(image_data, marca_agua_path, tipo_carta):
+    imagen = None
+    marca_agua = None
+    try:
+        with Image.open(BytesIO(image_data)) as original:
+            imagen = original.convert("RGBA")
+        marca_agua = cargar_marca_agua_base(marca_agua_path).copy()
 
         if imagen.height > imagen.width:
             factor = 1 / 2
@@ -122,30 +131,43 @@ def agregar_marca_agua(image_data, marca_agua_path, tipo_carta):
 
         imagen_io = BytesIO()
         imagen.save(imagen_io, format="PNG")
-        imagen_io.seek(0)
         return imagen_io.getvalue()
     except Exception as e:
-        print(f"Error al agregar marca de agua: {e}")
+        print(f"Error al agregar marca de agua: {e}", flush=True)
         return image_data
+    finally:
+        # Liberar memoria de PIL en cada carta para no acumularla durante la ejecucion
+        if imagen is not None:
+            imagen.close()
+        if marca_agua is not None:
+            marca_agua.close()
+
+
+def descargar_imagen(codigo_carta):
+    """Devuelve (bytes, None) si se descarga, (None, 404) si no existe, o lanza Exception."""
+    ultimo_error = None
+    for plantilla in IMAGE_URLS:
+        url = plantilla.format(codigo=codigo_carta)
+        try:
+            response = requests.get(url, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as e:
+            ultimo_error = e
+            continue
+        if response.status_code == 200:
+            return response.content, None
+        if response.status_code == 404:
+            return None, 404
+        ultimo_error = Exception(f"Error al obtener imagen: {response.status_code}")
+    raise ultimo_error
+
 
 def obtener_imagen(codigo_carta, tipo):
-    if codigo_carta in cache_imagenes:
-        return cache_imagenes[codigo_carta]
-
-    url = f"https://cdn.jsdelivr.net/gh/alaintxu/mc-ocr@main/images/accepted/{codigo_carta}.webp"
     try:
-        response = requests.get(url, timeout=REQUEST_TIMEOUT)
-        if response.status_code == 200:
-            imagen_data = response.content
-            imagen_data = agregar_marca_agua(imagen_data, marca_agua_path, tipo)
-            cache_imagenes[codigo_carta] = imagen_data
-            return imagen_data
-        if response.status_code == 404:
+        imagen_data, estado = descargar_imagen(codigo_carta)
+        if estado == 404:
             print(f"Imagen aun no publicada para {codigo_carta}, se reintentara en la proxima actualizacion", flush=True)
             return None
-        error_msg = f"HTTP {response.status_code}"
-        registrar_fallo_tarjeta(codigo_carta, error_msg, TARJETAS_FALLIDAS)
-        raise Exception(f"Error al obtener imagen: {response.status_code}")
+        return agregar_marca_agua(imagen_data, marca_agua_path, tipo)
     except requests.RequestException as e:
         error_msg = f"Red: {str(e)}"
         registrar_fallo_tarjeta(codigo_carta, error_msg, TARJETAS_FALLIDAS)
@@ -158,19 +180,11 @@ def obtener_imagen(codigo_carta, tipo):
         return None
 
 def procesar_carta(codigo, tipo):
-    # Saltar si la tarjeta ya ha fallado antes
-    if codigo in TARJETAS_FALLIDAS:
-        print(f"⏭️  Saltando {codigo} (falló previamente: {TARJETAS_FALLIDAS[codigo].get('error', 'desconocido')})", flush=True)
-        return
-
     info = obtener_info_carta(codigo)
     if not info:
         error_msg = "Carta no encontrada en base de datos"
         registrar_fallo_tarjeta(codigo, error_msg, TARJETAS_FALLIDAS)
         print(f"No se encontró información para la carta {codigo}", flush=True)
-        return
-
-    if "duplicate_of" in info:
         return
 
     inicio = time.perf_counter()
@@ -193,21 +207,18 @@ def procesar_carta(codigo, tipo):
 
 def descargar_cartas_con_marca():
     total = len(cartas_por_codigo)
-    pendientes = [codigo for codigo in sorted(cartas_por_codigo.keys()) if codigo not in IDS_DESCARGADOS]
-    saltadas_por_fallo = [c for c in pendientes if c in TARJETAS_FALLIDAS]
-    pendientes_procesables = [c for c in pendientes if c not in TARJETAS_FALLIDAS]
+    pendientes_procesables = [
+        codigo for codigo in sorted(cartas_por_codigo.keys())
+        if codigo not in IDS_DESCARGADOS and "duplicate_of" not in cartas_por_codigo[codigo]
+    ]
 
     print(f"Iniciando generacion de imagenes: {total} cartas totales", flush=True)
     print(f"Cartas ya cacheadas: {len(IDS_DESCARGADOS)}", flush=True)
-    print(f"Cartas pendientes de procesar: {len(pendientes)}", flush=True)
-    if saltadas_por_fallo:
-        print(f"⏭️  Cartas saltadas por fallos previos: {len(saltadas_por_fallo)}", flush=True)
     print(f"Cartas a intentar procesar: {len(pendientes_procesables)}", flush=True)
 
     if not pendientes_procesables:
         print("No hay cartas nuevas para procesar.", flush=True)
-        if saltadas_por_fallo:
-            print(f"(Hay {len(saltadas_por_fallo)} cartas que fallan; consulta failed_cards.json)", flush=True)
+        guardar_tarjetas_fallidas(TARJETAS_FALLIDAS)
         return
 
     started = time.perf_counter()
@@ -225,8 +236,9 @@ def descargar_cartas_con_marca():
 
     elapsed = time.perf_counter() - started
     print(f"Finalizado: {processed} procesadas, {elapsed:.1f}s en total", flush=True)
+    guardar_tarjetas_fallidas(TARJETAS_FALLIDAS)
     if TARJETAS_FALLIDAS:
-        print(f"⚠️  Hay {len(TARJETAS_FALLIDAS)} tarjetas en failed_cards.json que necesitan revisión", flush=True)
+        print(f"⚠️  Hay {len(TARJETAS_FALLIDAS)} tarjetas con error en esta ejecucion (ver failed_cards.json). Se reintentaran en la proxima.", flush=True)
 
 if __name__ == "__main__":
     descargar_cartas_con_marca()

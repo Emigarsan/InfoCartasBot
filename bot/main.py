@@ -195,6 +195,27 @@ async def ayuda(update: Update, context: CallbackContext):
     await update.message.delete()
 
 
+TELEGRAM_MAX_LEN = 4096
+
+
+def recortar_texto(texto: str, limite: int = TELEGRAM_MAX_LEN - 96) -> str:
+    """Recorta un texto para que quepa en un mensaje de Telegram.
+
+    Conserva el inicio y el final (donde suele estar el error real) y marca el corte.
+    """
+    if len(texto) <= limite:
+        return texto
+    marca = "\n[...recortado...]\n"
+    cabeza = limite // 3
+    cola = limite - cabeza - len(marca)
+    return texto[:cabeza] + marca + texto[-cola:]
+
+
+async def editar_estado(msg: Message, texto: str) -> None:
+    """edit_text seguro: recorta a la longitud máxima de Telegram."""
+    await msg.edit_text(recortar_texto(texto))
+
+
 def usuario_autorizado(update: Update) -> bool:
     global BOT_ADMIN_IDS
     user = update.effective_user
@@ -245,7 +266,7 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
                 if detalle:
                     texto += f"\nDetalle: {detalle}"
                 if texto != ultimo_render:
-                    await status_msg.edit_text(texto)
+                    await editar_estado(status_msg, texto)
                     ultimo_render = texto
 
             await asyncio.sleep(1.2)
@@ -253,9 +274,10 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
         result = await update_task
         if result["status"] == "error":
             texto = "Error durante la actualización:\n" + "\n".join(result["messages"][-5:])
-            if result.get("logs_dir"):
-                texto += f"\n\nLogs: {result['logs_dir']}"
-            await status_msg.edit_text(texto)
+            logs = f"\n\nLogs: {result['logs_dir']}" if result.get("logs_dir") else ""
+            # Recorta solo el detalle para que la ruta de logs siempre quede visible
+            texto = recortar_texto(texto, TELEGRAM_MAX_LEN - 96 - len(logs)) + logs
+            await editar_estado(status_msg, texto)
             return
 
         if result["changes_applied"]:
@@ -271,12 +293,12 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
                     resumen.append(backups[-1])
             if result.get("logs_dir"):
                 resumen.append(f"Logs: {result['logs_dir']}")
-            await status_msg.edit_text("\n".join(resumen))
+            await editar_estado(status_msg, "\n".join(resumen))
         else:
             await status_msg.edit_text("No se detectaron cambios en los repositorios. No se recargaron datos. Usa /actualizar force para forzar ejecución.")
     except Exception as e:
         logging.exception("Fallo en actualización en caliente")
-        await status_msg.edit_text(f"Error inesperado al actualizar: {e}")
+        await editar_estado(status_msg, f"Error inesperado al actualizar: {e}")
     finally:
         UPDATE_LOCK.release()
         await update.message.delete()

@@ -1,6 +1,7 @@
 # =========================================
 # BLOQUE 1: CARGA DE DATOS Y DEFINICIONES
 # =========================================
+import html
 import json
 import logging
 import asyncio
@@ -8,15 +9,18 @@ import re
 import unicodedata
 import os
 from pathlib import Path
+from typing import Optional
 from threading import Lock
 from queue import Empty, Queue
 from dotenv import load_dotenv
 from rapidfuzz import process, fuzz
 from telegram import Update, Message, InlineQueryResultPhoto, InputTextMessageContent, InlineQueryResultCachedPhoto, InlineQueryResultArticle
 from telegram.ext import Application, CommandHandler, CallbackContext, InlineQueryHandler
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from cachetools import TTLCache
 from telegram.constants import ParseMode
-from live_update.soft_updater import run_soft_update, check_soft_update
+from live_update.soft_updater import run_soft_update, check_soft_update, run_image_reprocess
+from live_update import historial_imagenes
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR.parent / ".env")
@@ -117,10 +121,7 @@ def recargar_datos_en_memoria() -> None:
     global cartas_por_nombre
     global cartas_por_codigo
     global cartas_por_nombre_norm
-    global cache_file_ids
-
-    with open(BASE_DIR / "data" / "IC_file_id_cache.json", encoding="utf-8") as f:
-        cache_file_ids = json.load(f)
+    recargar_cache_file_ids()
 
     nuevos_datos = cargar_datos()
     nuevas_cartas = nuevos_datos["marvelcdb_spanish.json"]["cartas"]
@@ -189,7 +190,10 @@ async def ayuda(update: Update, context: CallbackContext):
 - */actualizar* - (Admin) Actualiza datos desde GitHub y recarga en memoria sin reiniciar.
 - */actualizar force* - (Admin) Fuerza la actualización completa aunque no haya cambios remotos.
 - */check_update* - (Admin) Comprueba si hay cambios remotos sin aplicar actualización.
-- */estado_update* - (Admin) Estado de la actualización en caliente, backups y logs.'''
+- */estado_update* - (Admin) Estado de la actualización en caliente, backups y logs.
+- */fallidas* - (Admin) Cartas con problemas de imagen (errores repetidos, no publicadas...).
+- */reprocesar* códigos - (Admin) Vuelve a generar y subir la imagen de esas cartas.
+- */verificar_imagenes* [códigos] - (Admin) Comprueba que las imágenes guardadas siguen funcionando.'''
     msg = await update.message.reply_text(mensaje, parse_mode="Markdown", )
     asyncio.create_task(auto_delete_message(msg, 60))
     await update.message.delete()
@@ -216,6 +220,62 @@ async def editar_estado(msg: Message, texto: str) -> None:
     await msg.edit_text(recortar_texto(texto))
 
 
+# Evita avisar a los admins varias veces del mismo error en poco tiempo
+ERRORES_NOTIFICADOS = TTLCache(maxsize=500, ttl=1800)
+
+
+async def notificar_admins(bot, texto: str, clave: Optional[str] = None) -> None:
+    """Envía un aviso por privado a cada admin (como mucho una vez cada 30 min por error).
+
+    Para recibirlo, cada admin debe haber abierto antes un chat privado con el bot.
+    """
+    clave = clave or texto
+    if clave in ERRORES_NOTIFICADOS:
+        return
+    ERRORES_NOTIFICADOS[clave] = True
+    for admin_id in cargar_admin_ids():
+        try:
+            await bot.send_message(admin_id, recortar_texto(texto))
+        except Exception as e:
+            logging.warning("No se pudo avisar al admin %s: %s", admin_id, e)
+
+
+def describir_update(update: object) -> str:
+    """Resume qué estaba haciendo el usuario cuando ocurrió el error."""
+    if not isinstance(update, Update):
+        return "(sin update: error interno o de conexión)"
+    user = update.effective_user
+    if user:
+        quien = f"usuario {user.id}" + (f" (@{user.username})" if user.username else "")
+    else:
+        quien = "usuario desconocido"
+    if update.inline_query:
+        return f"Búsqueda inline {update.inline_query.query!r} de {quien}"
+    if update.effective_message and update.effective_message.text:
+        return f"Mensaje {update.effective_message.text!r} de {quien}"
+    return f"Update de {quien}"
+
+
+async def error_handler(update: object, context: CallbackContext) -> None:
+    """Registra cualquier error no capturado y avisa a los admins."""
+    error = context.error
+    logging.error("Error procesando update: %s", describir_update(update), exc_info=error)
+
+    # Errores esperables que no merecen aviso
+    if isinstance(error, (NetworkError, TimedOut)) and not isinstance(error, BadRequest):
+        return  # cortes de red puntuales; la librería reintenta sola
+    if isinstance(error, BadRequest) and es_query_caducada(error):
+        return
+
+    texto = (
+        "⚠️ Error en el bot\n"
+        f"Tipo: {type(error).__name__}\n"
+        f"Detalle: {error}\n"
+        f"Contexto: {describir_update(update)}"
+    )
+    await notificar_admins(context.bot, texto, clave=f"{type(error).__name__}:{error}")
+
+
 def usuario_autorizado(update: Update) -> bool:
     global BOT_ADMIN_IDS
     user = update.effective_user
@@ -223,6 +283,40 @@ def usuario_autorizado(update: Update) -> bool:
         return False
     BOT_ADMIN_IDS = cargar_admin_ids()
     return user.id in BOT_ADMIN_IDS
+
+
+async def ejecutar_con_progreso(status_msg: Message, texto_inicial: str, nombre: str, funcion, *args) -> dict:
+    """Ejecuta una función del updater en un hilo y va editando status_msg con su progreso.
+
+    La función debe aceptar un callback de progreso como último argumento.
+    """
+    progress_queue: Queue = Queue()
+    tarea = asyncio.create_task(asyncio.to_thread(funcion, *args, progress_queue.put))
+    ultimo_render = texto_inicial
+
+    while not tarea.done():
+        ultimo_evento = None
+        while True:
+            try:
+                ultimo_evento = progress_queue.get_nowait()
+            except Empty:
+                break
+
+        if ultimo_evento:
+            detalle = ultimo_evento.get("detail", "")
+            texto = f"{nombre} en curso: {ultimo_evento.get('percent', 0)}%\nPaso: {ultimo_evento.get('step', 'desconocido')}"
+            if detalle:
+                texto += f"\nDetalle: {detalle}"
+            if texto != ultimo_render:
+                try:
+                    await editar_estado(status_msg, texto)
+                    ultimo_render = texto
+                except BadRequest as e:
+                    logging.warning("No se pudo actualizar el mensaje de progreso: %s", e)
+
+        await asyncio.sleep(1.2)
+
+    return await tarea
 
 
 async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
@@ -244,39 +338,17 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
     inicio = "Iniciando actualización forzada en caliente..." if force_update else "Iniciando actualización en caliente..."
     status_msg = await update.message.reply_text(inicio, )
     try:
-        progress_queue: Queue = Queue()
-
-        def on_progress(event: dict) -> None:
-            progress_queue.put(event)
-
-        update_task = asyncio.create_task(asyncio.to_thread(run_soft_update, BASE_DIR, force_update, on_progress))
-        ultimo_render = inicio
-
-        while not update_task.done():
-            ultimo_evento = None
-            while True:
-                try:
-                    ultimo_evento = progress_queue.get_nowait()
-                except Empty:
-                    break
-
-            if ultimo_evento:
-                detalle = ultimo_evento.get("detail", "")
-                texto = f"Actualización en curso: {ultimo_evento.get('percent', 0)}%\nPaso: {ultimo_evento.get('step', 'desconocido')}"
-                if detalle:
-                    texto += f"\nDetalle: {detalle}"
-                if texto != ultimo_render:
-                    await editar_estado(status_msg, texto)
-                    ultimo_render = texto
-
-            await asyncio.sleep(1.2)
-
-        result = await update_task
+        result = await ejecutar_con_progreso(status_msg, inicio, "Actualización", run_soft_update, BASE_DIR, force_update)
+        resumen_imagenes = result.get("resumen_imagenes", "")
         if result["status"] == "error":
             texto = "Error durante la actualización:\n" + "\n".join(result["messages"][-5:])
-            logs = f"\n\nLogs: {result['logs_dir']}" if result.get("logs_dir") else ""
-            # Recorta solo el detalle para que la ruta de logs siempre quede visible
-            texto = recortar_texto(texto, TELEGRAM_MAX_LEN - 96 - len(logs)) + logs
+            cola = ""
+            if resumen_imagenes:
+                cola += f"\n\n{resumen_imagenes}"
+            if result.get("logs_dir"):
+                cola += f"\n\nLogs: {result['logs_dir']}"
+            # Recorta solo el detalle para que el resumen y la ruta de logs siempre queden visibles
+            texto = recortar_texto(texto, TELEGRAM_MAX_LEN - 96 - len(cola)) + cola
             await editar_estado(status_msg, texto)
             return
 
@@ -291,6 +363,8 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
                 backups = [m for m in result["messages"] if m.startswith("Backup completo guardado en ")]
                 if backups:
                     resumen.append(backups[-1])
+            if resumen_imagenes:
+                resumen.append("\n" + resumen_imagenes)
             if result.get("logs_dir"):
                 resumen.append(f"Logs: {result['logs_dir']}")
             await editar_estado(status_msg, "\n".join(resumen))
@@ -358,6 +432,259 @@ async def check_actualizacion(update: Update, context: CallbackContext) -> None:
         await update.message.delete()
 
 
+# ==========================================================
+# BLOQUE 2b: COMANDOS ADMIN DE MANTENIMIENTO DE IMÁGENES
+# ==========================================================
+
+MAX_CODIGOS_REPROCESAR = 50
+CONCURRENCIA_VERIFICACION = 8
+
+
+async def responder_temporal(update: Update, texto: str, segundos: int = 10) -> None:
+    """Responde con un mensaje que se borra solo y elimina el comando del usuario."""
+    msg = await update.message.reply_text(recortar_texto(texto))
+    asyncio.create_task(auto_delete_message(msg, segundos))
+    try:
+        await update.message.delete()
+    except BadRequest as e:
+        logging.warning("No se pudo borrar el comando: %s", e)
+
+
+def parsear_codigos(args) -> tuple[list[str], list[str], dict[str, str]]:
+    """Convierte los argumentos de un comando en códigos de carta.
+
+    Devuelve (códigos válidos sin repetir, entradas no válidas, {duplicado: original}).
+    Las cartas que son reimpresión de otra (duplicate_of) usan la imagen del original.
+    """
+    validos, invalidos, redirigidos = [], [], {}
+    for token in re.split(r"[\s,]+", " ".join(args or [])):
+        token = token.strip().lower()
+        if not token:
+            continue
+        if not CODE_RE.match(token) or token not in cartas_por_codigo:
+            invalidos.append(token)
+            continue
+        codigo = codigo_carta_duplicados(token)
+        if codigo != token:
+            redirigidos[token] = codigo
+        if codigo not in validos:
+            validos.append(codigo)
+    return validos, invalidos, redirigidos
+
+
+def segundos_retry_after(error: RetryAfter) -> float:
+    """retry_after es un int o un timedelta según la versión de python-telegram-bot."""
+    valor = error.retry_after
+    return valor.total_seconds() if hasattr(valor, "total_seconds") else float(valor)
+
+
+def nombre_carta(codigo: str) -> str:
+    carta = cartas_por_codigo.get(codigo) or {}
+    return carta.get("name", "?")
+
+
+def recargar_cache_file_ids() -> None:
+    global cache_file_ids
+    with open(BASE_DIR / "data" / "IC_file_id_cache.json", encoding="utf-8") as f:
+        cache_file_ids = json.load(f)
+
+
+async def reprocesar(update: Update, context: CallbackContext) -> None:
+    """/reprocesar <códigos>: vuelve a generar y subir la imagen de cartas concretas."""
+    if not usuario_autorizado(update):
+        await responder_temporal(update, "No tienes permisos para este comando.")
+        return
+
+    codigos, invalidos, redirigidos = parsear_codigos(context.args)
+    if not codigos:
+        texto = "Uso: /reprocesar <código> [código ...]\nEjemplo: /reprocesar 50039 60035"
+        if invalidos:
+            texto += f"\n\nCódigos no encontrados: {', '.join(invalidos)}"
+        await responder_temporal(update, texto, 20)
+        return
+    if len(codigos) > MAX_CODIGOS_REPROCESAR:
+        await responder_temporal(update, f"Como mucho {MAX_CODIGOS_REPROCESAR} cartas por comando (has pedido {len(codigos)}).", 20)
+        return
+
+    if not UPDATE_LOCK.acquire(blocking=False):
+        await responder_temporal(update, "Ya hay una actualización o verificación en curso. Espera a que termine.")
+        return
+
+    inicio = f"Reprocesando {len(codigos)} carta(s): {', '.join(codigos)}"
+    status_msg = await update.message.reply_text(recortar_texto(inicio))
+    try:
+        file_ids_antes = {codigo: cache_file_ids.get(codigo) for codigo in codigos}
+        result = await ejecutar_con_progreso(status_msg, inicio, "Reprocesado", run_image_reprocess, BASE_DIR, codigos)
+        recargar_cache_file_ids()
+        hist = historial_imagenes.cargar()
+
+        lineas = [f"Reprocesado terminado ({len(codigos)} carta(s)):"]
+        for codigo in codigos:
+            nuevo = cache_file_ids.get(codigo)
+            if nuevo and nuevo != file_ids_antes[codigo]:
+                lineas.append(f"✅ {codigo} {nombre_carta(codigo)}: imagen nueva subida")
+            else:
+                entrada = hist.get(codigo, {})
+                motivo = historial_imagenes.DESCRIPCION_ESTADOS.get(entrada.get("estado"), "sin cambios")
+                error = f" ({entrada['ultimo_error']})" if entrada.get("ultimo_error") else ""
+                conserva = " Se mantiene la imagen anterior." if nuevo else ""
+                lineas.append(f"❌ {codigo} {nombre_carta(codigo)}: {motivo}{error}.{conserva}")
+        if redirigidos:
+            lineas.append("\nReimpresiones (usan la imagen del original): "
+                          + ", ".join(f"{d}→{o}" for d, o in redirigidos.items()))
+        if invalidos:
+            lineas.append(f"\nCódigos no encontrados: {', '.join(invalidos)}")
+        if result["status"] == "error":
+            lineas.append("\nError en el proceso:\n" + "\n".join(result["messages"][-2:]))
+        cola = f"\n\nLogs: {result['logs_dir']}" if result.get("logs_dir") else ""
+        texto = "\n".join(lineas)
+        await editar_estado(status_msg, recortar_texto(texto, TELEGRAM_MAX_LEN - 96 - len(cola)) + cola)
+    except Exception as e:
+        logging.exception("Fallo en reprocesado de imágenes")
+        await editar_estado(status_msg, f"Error inesperado al reprocesar: {e}")
+    finally:
+        UPDATE_LOCK.release()
+        try:
+            await update.message.delete()
+        except BadRequest:
+            pass
+
+
+async def fallidas(update: Update, context: CallbackContext) -> None:
+    """/fallidas: lista las cartas con problemas de imagen según el historial."""
+    if not usuario_autorizado(update):
+        await responder_temporal(update, "No tienes permisos para este comando.")
+        return
+
+    hist = historial_imagenes.cargar()
+    if not hist:
+        await responder_temporal(update, "No hay cartas con problemas de imagen registradas. 🎉", 30)
+        return
+
+    grupos = historial_imagenes.agrupar(hist)
+    iconos = {
+        historial_imagenes.ERROR: "❌",
+        historial_imagenes.ERROR_SUBIDA: "📤",
+        historial_imagenes.IMAGEN_ROTA: "💔",
+        historial_imagenes.NO_PUBLICADA: "⏳",
+    }
+    lineas = [f"Cartas con problemas de imagen: {len(hist)}"]
+    reintentables = []
+    for estado in (historial_imagenes.ERROR, historial_imagenes.ERROR_SUBIDA,
+                   historial_imagenes.IMAGEN_ROTA, historial_imagenes.NO_PUBLICADA):
+        codigos = grupos.get(estado, [])
+        if not codigos:
+            continue
+        lineas.append(f"\n{iconos[estado]} {historial_imagenes.DESCRIPCION_ESTADOS[estado]} ({len(codigos)})")
+        if estado == historial_imagenes.NO_PUBLICADA:
+            # Suelen ser muchas y es normal: solo códigos
+            lineas.append(", ".join(f"{c}×{hist[c].get('intentos', 1)}" for c in codigos))
+            continue
+        reintentables.extend(codigos)
+        for c in codigos:
+            e = hist[c]
+            fecha = str(e.get("ultimo_fallo", ""))[:10]
+            n = int(e.get("intentos", 1))
+            veces = "1 fallo" if n == 1 else f"{n} fallos seguidos"
+            error = str(e.get("ultimo_error", ""))
+            if len(error) > 120:
+                error = error[:117] + "..."
+            lineas.append(f"• {c} {nombre_carta(c)} — {veces}, último {fecha}: {error}")
+
+    lineas.append("\n(×N = intentos seguidos sin imagen)")
+    if reintentables:
+        lineas.append("Para reintentarlas ahora:\n/reprocesar " + " ".join(reintentables[:MAX_CODIGOS_REPROCESAR]))
+    await responder_temporal(update, "\n".join(lineas), 300)
+
+
+async def verificar_imagenes(update: Update, context: CallbackContext) -> None:
+    """/verificar_imagenes [códigos]: comprueba con Telegram que los file_id guardados siguen funcionando."""
+    if not usuario_autorizado(update):
+        await responder_temporal(update, "No tienes permisos para este comando.")
+        return
+
+    if context.args:
+        codigos, invalidos, _ = parsear_codigos(context.args)
+        if not codigos:
+            await responder_temporal(update, f"Códigos no encontrados: {', '.join(invalidos)}", 20)
+            return
+    else:
+        codigos, invalidos = sorted(cache_file_ids.keys()), []
+
+    if not UPDATE_LOCK.acquire(blocking=False):
+        await responder_temporal(update, "Ya hay una actualización o verificación en curso. Espera a que termine.")
+        return
+
+    status_msg = await update.message.reply_text(f"Verificando {len(codigos)} imágenes en Telegram...")
+    rotas: dict[str, str] = {}
+    sin_imagen: list[str] = []
+    no_comprobadas: list[str] = []
+    semaforo = asyncio.Semaphore(CONCURRENCIA_VERIFICACION)
+
+    async def comprobar(codigo: str) -> None:
+        file_id = cache_file_ids.get(codigo)
+        if not file_id:
+            sin_imagen.append(codigo)
+            return
+        async with semaforo:
+            for _ in range(3):
+                try:
+                    await context.bot.get_file(file_id)
+                    return
+                except RetryAfter as e:
+                    await asyncio.sleep(segundos_retry_after(e) + 1)
+                except BadRequest as e:
+                    rotas[codigo] = str(e)
+                    return
+                except (TimedOut, NetworkError):
+                    await asyncio.sleep(2)
+            no_comprobadas.append(codigo)
+
+    try:
+        bloque = 200
+        for i in range(0, len(codigos), bloque):
+            await asyncio.gather(*(comprobar(c) for c in codigos[i:i + bloque]))
+            hechas = min(i + bloque, len(codigos))
+            if hechas < len(codigos):
+                try:
+                    await status_msg.edit_text(f"Verificando imágenes: {hechas}/{len(codigos)} (rotas hasta ahora: {len(rotas)})")
+                except BadRequest:
+                    pass
+
+        # Guardar el resultado en el historial para que aparezca en /fallidas
+        hist = historial_imagenes.cargar()
+        for codigo, error in rotas.items():
+            historial_imagenes.registrar_fallo(hist, codigo, historial_imagenes.IMAGEN_ROTA, error)
+        for codigo in codigos:
+            if codigo not in rotas and codigo not in no_comprobadas and codigo not in sin_imagen:
+                historial_imagenes.registrar_exito(hist, codigo, solo_estados={historial_imagenes.IMAGEN_ROTA})
+        historial_imagenes.guardar(hist)
+
+        lineas = [f"Verificación terminada: {len(codigos)} cartas comprobadas."]
+        if rotas:
+            lineas.append(f"\n💔 Imágenes rotas: {len(rotas)}")
+            lineas.extend(f"• {c} {nombre_carta(c)}: {err}" for c, err in sorted(rotas.items()))
+            lineas.append("\nPara repararlas:\n/reprocesar " + " ".join(sorted(rotas)[:MAX_CODIGOS_REPROCESAR]))
+        else:
+            lineas.append("✅ Todas las imágenes guardadas funcionan.")
+        if sin_imagen:
+            lineas.append(f"\nSin imagen en caché: {', '.join(sin_imagen)}")
+        if invalidos:
+            lineas.append(f"\nCódigos no encontrados: {', '.join(invalidos)}")
+        if no_comprobadas:
+            lineas.append(f"\nNo se pudieron comprobar (red): {', '.join(no_comprobadas)}")
+        await editar_estado(status_msg, "\n".join(lineas))
+    except Exception as e:
+        logging.exception("Fallo en verificación de imágenes")
+        await editar_estado(status_msg, f"Error inesperado al verificar: {e}")
+    finally:
+        UPDATE_LOCK.release()
+        try:
+            await update.message.delete()
+        except BadRequest:
+            pass
+
+
 async def mi_id(update: Update, context: CallbackContext) -> None:
     """Devuelve el ID de Telegram del usuario que ejecuta el comando."""
     user = update.effective_user
@@ -371,13 +698,59 @@ async def mi_id(update: Update, context: CallbackContext) -> None:
     asyncio.create_task(auto_delete_message(msg, 30))
     await update.message.delete()
 
+MARCADORES_A_HTML = {"*": "b", "_": "i"}
+SEPARADOR_HR = "-" * 42
+_HR_RE = re.compile(r"<\s*hr\s*/?\s*>", re.IGNORECASE)
+# Restos de etiquetas mal escritas en el origen: <b/>, </>, <B> son negritas rotas
+_NEGRITA_ROTA_RE = re.compile(r"</?\s*[bB]?\s*/?>")
+_ETIQUETA_SUELTA_RE = re.compile(r"</?\s*[a-zA-Z]{0,4}\s*/?>")
+
+
+def markdown_a_html(texto) -> str:
+    """Convierte el formato de las cartas (*negrita*, _cursiva_) a HTML de Telegram.
+
+    Mismas reglas que el Markdown clásico de Telegram (sin anidar: dentro de una
+    negrita, '_' es literal), pero tolerante con datos rotos: un marcador sin
+    cierre se aplica hasta el final del texto en vez de hacer fallar el envío.
+    Todo el contenido se escapa, así que el resultado siempre es HTML válido.
+    """
+    if not texto:
+        return ""
+    texto = _HR_RE.sub(SEPARADOR_HR, str(texto))
+    texto = _NEGRITA_ROTA_RE.sub("*", texto)
+    texto = _ETIQUETA_SUELTA_RE.sub("", texto)
+
+    partes = []
+    i, n = 0, len(texto)
+    while i < n:
+        marcador = texto[i]
+        if marcador in MARCADORES_A_HTML:
+            fin = texto.find(marcador, i + 1)
+            if fin == -1:
+                fin = n  # Sin cierre: aplicar hasta el final
+            contenido = html.escape(texto[i + 1:fin], quote=False)
+            if contenido.strip():
+                etiqueta = MARCADORES_A_HTML[marcador]
+                partes.append(f"<{etiqueta}>{contenido}</{etiqueta}>")
+            else:
+                partes.append(contenido)
+            i = fin + 1
+        else:
+            j = i
+            while j < n and texto[j] not in MARCADORES_A_HTML:
+                j += 1
+            partes.append(html.escape(texto[i:j], quote=False))
+            i = j
+    return "".join(partes)
+
+
 async def generar_mensaje_carta(carta):
-    """Genera un mensaje con información formateada de una carta."""
-    mensaje = f"*{carta['name']}* ({carta['code']})\n"
-    mensaje += f"*Rasgos:* {carta.get('traits', '')}\n"
-    mensaje += f"*Texto:*\n{carta.get('text', 'Sin descripción.')}\n"
+    """Genera un mensaje (HTML de Telegram) con información formateada de una carta."""
+    mensaje = f"<b>{html.escape(carta.get('name', ''), quote=False)}</b> ({carta['code']})\n"
+    mensaje += f"<b>Rasgos:</b> {markdown_a_html(carta.get('traits', ''))}\n"
+    mensaje += f"<b>Texto:</b>\n{markdown_a_html(carta.get('text', 'Sin descripción.'))}\n"
     if "errata" in carta:
-        mensaje += f"\n*ERRATA:*\n{carta.get('errata')}\n"
+        mensaje += f"\n<b>ERRATA:</b>\n{markdown_a_html(carta.get('errata'))}\n"
     return mensaje
 
 
@@ -468,7 +841,8 @@ def obtener_codigo_carta(carta):
     return carta['duplicate_of'] if 'duplicate_of' in carta else carta['code']
 
 def codigo_carta_duplicados(codigo):
-    return obtener_codigo_carta(cartas_por_codigo[codigo])
+    carta = cartas_por_codigo.get(codigo)
+    return obtener_codigo_carta(carta) if carta else codigo
 
 def comprobar_villano(carta):
     fases = {"1": "I", "2": "II", "3": "III", "4": "IV", "A": "A", "B": "B", "sin": ""}
@@ -491,39 +865,91 @@ def obtener_info_carta(codigo):
 
 CODE_RE = re.compile(r"^\d{5}[abcd]?$", re.IGNORECASE)  # Coincide con códigos como 12345 o 12345a
 
+
+def construir_resultados(entradas, con_fotos: bool = True) -> list:
+    """Crea los resultados inline a partir de (id, codigo, titulo, caption).
+
+    Con con_fotos=False todo se envía como texto: se usa como respaldo cuando
+    Telegram rechaza la respuesta por un file_id de imagen roto.
+    """
+    items = []
+    for result_id, codigo, title, caption in entradas:
+        file_id = cache_file_ids.get(codigo) if con_fotos else None
+        if file_id:
+            items.append(InlineQueryResultCachedPhoto(
+                id=result_id,
+                photo_file_id=file_id,
+                title=title,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            ))
+        else:
+            items.append(InlineQueryResultArticle(
+                id=result_id,
+                title=title,
+                input_message_content=InputTextMessageContent(
+                    message_text=caption,
+                    parse_mode=ParseMode.HTML,
+                ),
+            ))
+    return items
+
+
+def es_query_caducada(error: Exception) -> bool:
+    """Telegram rechaza respuestas a búsquedas inline ya caducadas (el usuario siguió escribiendo)."""
+    texto = str(error).lower()
+    return "query is too old" in texto or "query id is invalid" in texto
+
+
+async def responder_inline(update: Update, context: CallbackContext, entradas, cache_time: int) -> None:
+    """Responde a la búsqueda inline; si Telegram la rechaza, reintenta solo con texto y avisa a los admins."""
+    try:
+        await update.inline_query.answer(results=construir_resultados(entradas), cache_time=cache_time, is_personal=True)
+        return
+    except BadRequest as error:
+        if es_query_caducada(error):
+            return
+        primer_error = error
+
+    codigos_con_foto = [codigo for _, codigo, _, _ in entradas if codigo in cache_file_ids]
+    if not codigos_con_foto:
+        raise primer_error  # No es problema de imágenes: lo gestiona el error handler
+
+    logging.warning("Respuesta inline rechazada (%s); reintentando sin imágenes. Cartas con imagen: %s",
+                    primer_error, codigos_con_foto)
+    await notificar_admins(
+        context.bot,
+        "⚠️ Telegram rechazó una búsqueda inline y se respondió sin imágenes.\n"
+        f"Búsqueda: {update.inline_query.query!r}\n"
+        f"Error: {primer_error}\n"
+        f"Cartas con imagen en la respuesta: {', '.join(codigos_con_foto)}\n"
+        "Si el error habla de 'file identifier', alguna de esas imágenes está rota. "
+        f"Compruébalas con /verificar_imagenes {' '.join(codigos_con_foto)} "
+        "y repara las rotas con /reprocesar.",
+        clave=f"inline:{primer_error}:{','.join(codigos_con_foto)}",
+    )
+    try:
+        await update.inline_query.answer(results=construir_resultados(entradas, con_fotos=False),
+                                         cache_time=cache_time, is_personal=True)
+    except BadRequest as error:
+        if not es_query_caducada(error):
+            raise
+
+
 async def inline_query_handler(update: Update, context: CallbackContext) -> None:
     """Responde a una consulta inline del usuario con resultados de cartas."""
     q = update.inline_query.query.strip()
     if not q:
         return
 
-    items = []
     # 1) Si es código exacto (por ejemplo: 01001a)
     if CODE_RE.match(q):
         codigo = codigo_carta_duplicados(q.lower())
         carta = cartas_por_codigo.get(codigo)
         if carta:
             caption = await generar_mensaje_carta(carta)
-            file_id = cache_file_ids.get(codigo)
-            title = f"{carta['name']} ({codigo})"
-            if file_id:
-                items.append(InlineQueryResultCachedPhoto(
-                    id=f"code_{codigo}",
-                    photo_file_id=file_id,
-                    title=title,
-                    caption=caption,
-                    parse_mode="Markdown",
-                ))
-            else:
-                items.append(InlineQueryResultArticle(
-                    id=f"code_{codigo}",
-                    title=title,
-                    input_message_content=InputTextMessageContent(
-                        message_text=caption,
-                        parse_mode="Markdown",
-                    ),
-                ))
-            await update.inline_query.answer(results=items, cache_time=0, is_personal=True)
+            title = f"{carta.get('name', '')} ({codigo})"
+            await responder_inline(update, context, [(f"code_{codigo}", codigo, title, caption)], cache_time=0)
             return
 
     # 2) Si no es código, buscar por nombre normalizado
@@ -531,9 +957,10 @@ async def inline_query_handler(update: Update, context: CallbackContext) -> None
     if not resultados:
         return
 
+    entradas = []
     for idx, carta in enumerate(resultados[:20]):
         codigo = obtener_codigo_carta(carta)
-        info = obtener_info_carta(codigo)
+        info = obtener_info_carta(codigo) or carta
         title = f"{comprobar_villano(carta)} ({codigo})"
         caption = await generar_mensaje_carta(carta)
 
@@ -541,25 +968,9 @@ async def inline_query_handler(update: Update, context: CallbackContext) -> None
             title += f" - Aspecto: {trad_aspecto.get(info.get('faction_code', ''), '')}"
         else:
             title += f" - Set: {trad_sets.get(info.get('set_code', ''), '')}"
-        if codigo in cache_file_ids:
-            items.append(InlineQueryResultCachedPhoto(
-                id=f"{codigo}_{idx}",
-                photo_file_id=cache_file_ids[codigo],
-                title=title,
-                caption=caption,
-                parse_mode="Markdown",
-            ))
-        else:
-            items.append(InlineQueryResultArticle(
-                id=f"{codigo}_{idx}",
-                title=title,
-                input_message_content=InputTextMessageContent(
-                    message_text=caption,
-                    parse_mode="Markdown",
-                ),
-            ))
+        entradas.append((f"{codigo}_{idx}", codigo, title, caption))
 
-    await update.inline_query.answer(results=items, cache_time=1, is_personal=True)
+    await responder_inline(update, context, entradas, cache_time=1)
 
 
 # ===================================================
@@ -596,14 +1007,14 @@ async def buscar_cartas_por_filtro(update: Update, context: CallbackContext) -> 
         await update.message.delete()
         return
 
-    mensaje = "Cartas encontradas por la búsqueda '"
-    mensaje += ", ".join(f"{k}={v}" for k, v in filtros.items()) + "':\n"
+    filtros_html = html.escape(", ".join(f"{k}={v}" for k, v in filtros.items()), quote=False)
+    mensaje = f"Cartas encontradas por la búsqueda '{filtros_html}':\n"
     for carta in cartas_filtradas[:10]:
-        mensaje += f"- *{carta['name']}* ({carta['code']})\n"
+        mensaje += f"- <b>{html.escape(carta.get('name', ''), quote=False)}</b> ({carta['code']})\n"
     if len(cartas_filtradas) > 10:
         mensaje += f"\nSe encontraron {len(cartas_filtradas)} cartas. Usa filtros más específicos."
 
-    msg = await update.message.reply_text(mensaje, parse_mode="Markdown", )
+    msg = await update.message.reply_text(mensaje, parse_mode=ParseMode.HTML)
     asyncio.create_task(auto_delete_message(msg, 40))
     await update.message.delete()
 
@@ -651,7 +1062,11 @@ def main():
     application.add_handler(CommandHandler("actualizar", actualizar_servidor))
     application.add_handler(CommandHandler("check_update", check_actualizacion))
     application.add_handler(CommandHandler("estado_update", estado_actualizacion))
+    application.add_handler(CommandHandler("reprocesar", reprocesar))
+    application.add_handler(CommandHandler("fallidas", fallidas))
+    application.add_handler(CommandHandler("verificar_imagenes", verificar_imagenes))
     application.add_handler(InlineQueryHandler(inline_query_handler))
+    application.add_error_handler(error_handler)
     application.run_polling()
 
 

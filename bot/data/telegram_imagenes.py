@@ -12,6 +12,13 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+# Historial de fallos compartido con el bot (bot/live_update/historial_imagenes.py)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from live_update import historial_imagenes as historial  # noqa: E402
+
+# Uso: python telegram_imagenes.py [codigo ...]  (sin codigos: sube todas las pendientes)
+CODIGOS_PEDIDOS = {c.strip().lower() for c in sys.argv[1:] if c.strip()}
+
 
 def log(msg: str) -> None:
     """Print con timestamp y flush inmediato, para poder distinguir en el
@@ -52,6 +59,14 @@ async def main():
 
     count = 0  # contador de nuevas imágenes procesadas
     fallidas = []  # imágenes que se saltaron por atasco/error
+    hist = historial.cargar()
+
+    def registrar_fallo_subida(code, error):
+        historial.registrar_fallo(hist, code, historial.ERROR_SUBIDA, error)
+        try:
+            historial.guardar(hist)
+        except OSError as e:
+            log(f"Aviso: no se pudo guardar el historial de fallos: {e}")
     MAX_RETRY_AFTER_ATTEMPTS = 5
 
     async def esperar_con_heartbeat(segundos: float, motivo: str) -> None:
@@ -89,6 +104,11 @@ async def main():
 
         file_id = msg.photo[-1].file_id
         cache[code] = file_id
+        if historial.registrar_exito(hist, code):
+            try:
+                historial.guardar(hist)
+            except OSError as e:
+                log(f"Aviso: no se pudo guardar el historial de fallos: {e}")
 
         # Borra el mensaje para no ensuciar el chat (si esto se atasca, no perdemos el file_id)
         try:
@@ -104,7 +124,15 @@ async def main():
         todas = []
     else:
         todas = sorted(p for p in IMAGES_DIR.iterdir() if p.suffix.lower() == ".png")
-    pendientes = [p for p in todas if p.stem not in cache]
+    if CODIGOS_PEDIDOS:
+        # Cartas pedidas explicitamente (/reprocesar): se suben aunque ya tengan
+        # file_id, y el nuevo sustituye al antiguo solo si la subida sale bien.
+        todas = [p for p in todas if p.stem in CODIGOS_PEDIDOS]
+        log(f"Solo se suben las cartas pedidas: {', '.join(sorted(CODIGOS_PEDIDOS))}")
+        sin_png = sorted(CODIGOS_PEDIDOS - {p.stem for p in todas})
+        if sin_png:
+            log(f"Sin imagen generada (no se suben): {', '.join(sin_png)}")
+    pendientes = [p for p in todas if p.stem not in cache or p.stem in CODIGOS_PEDIDOS]
     log(
         f"Total imagenes en carpeta: {len(todas)} | ya cacheadas: {len(todas) - len(pendientes)} | "
         f"pendientes de subir: {len(pendientes)}"
@@ -119,7 +147,7 @@ async def main():
         # 2) Recorre la carpeta y sube sólo las nuevas
         for img_path in todas:
             code = img_path.stem
-            if code in cache:
+            if code in cache and code not in CODIGOS_PEDIDOS:
                 count += 1
                 continue                # ya cacheado
 
@@ -129,10 +157,12 @@ async def main():
             except asyncio.TimeoutError:
                 log(f"Atascada: {code} no respondió en {PER_IMAGE_TIMEOUT}s, se salta.")
                 fallidas.append(code)
+                registrar_fallo_subida(code, f"Sin respuesta en {PER_IMAGE_TIMEOUT}s")
                 continue
             except Exception as e:
                 log(f"Error subiendo {code}: {e}, se salta.")
                 fallidas.append(code)
+                registrar_fallo_subida(code, e)
                 continue
 
             # Pausa mínima para no chocar con rate limits

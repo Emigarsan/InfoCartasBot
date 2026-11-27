@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from live_update import historial_imagenes
+
 
 CONFIG_FILES_TO_COPY = ["factions.json", "sets.json", "types.json", "packs.json"]
 BACKUP_KEEP_DEFAULT = 4
@@ -184,6 +186,8 @@ def _run_command(command: List[str], cwd: Optional[Path] = None, timeout: int = 
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=timeout,
         )
@@ -223,6 +227,10 @@ def _run_command_streaming(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        # Los scripts escriben en UTF-8 (emojis incluidos); sin esto se decodifica con
+        # la codificación del sistema y el hilo lector puede caerse a mitad de salida.
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -520,6 +528,7 @@ def _run_image_pipeline(
     log_dir: Path,
     progress_log: Optional[List[Dict[str, object]]] = None,
     progress_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+    codigos: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """Genera imagenes con marca de agua y las sube a Telegram.
 
@@ -532,9 +541,10 @@ def _run_image_pipeline(
     log_marca = log_dir / "06_marca_agua.log"
     log_upload = log_dir / "07_telegram_imagenes.log"
     progress_log = progress_log if progress_log is not None else []
+    extra_args = list(codigos or [])
 
     ok, output = _run_command_streaming(
-        [sys.executable, "marca_agua_v2.py"],
+        [sys.executable, "marca_agua_v2.py", *extra_args],
         cwd=data_dir,
         log_file=log_marca,
         timeout=3600,
@@ -544,7 +554,7 @@ def _run_image_pipeline(
         return False, f"Error en marca_agua_v2.py: {output}"
 
     ok, output = _run_command_streaming(
-        [sys.executable, "telegram_imagenes.py"],
+        [sys.executable, "telegram_imagenes.py", *extra_args],
         cwd=data_dir,
         log_file=log_upload,
         timeout=7200,
@@ -755,6 +765,7 @@ def run_soft_update(
             "messages": [detail],
             "progress": progress_log,
             "logs_dir": str(run_log_dir),
+            "resumen_imagenes": historial_imagenes.resumen_corto(historial_imagenes.cargar()),
         }
     messages.append(detail)
 
@@ -767,7 +778,70 @@ def run_soft_update(
         "messages": messages,
         "progress": progress_log,
         "logs_dir": str(run_log_dir),
+        "resumen_imagenes": historial_imagenes.resumen_corto(historial_imagenes.cargar()),
     }
+
+
+def _borrar_pngs(data_dir: Path, codigos: List[str]) -> List[str]:
+    """Borra los PNG generados antes, para no volver a subir una imagen antigua
+    si la nueva descarga falla. Devuelve los códigos cuyo PNG se borró."""
+    borrados = []
+    for codigo in codigos:
+        png = data_dir / "imagenes_con_marca" / f"{codigo}.png"
+        if png.exists():
+            png.unlink()
+            borrados.append(codigo)
+    return borrados
+
+
+def run_image_reprocess(
+    base_dir: Path,
+    codigos: List[str],
+    progress_callback: Optional[Callable[[Dict[str, object]], None]] = None,
+) -> Dict[str, object]:
+    """Vuelve a generar y subir la imagen de cartas concretas (comando /reprocesar).
+
+    No toca los repositorios ni regenera los JSON: hace backup y ejecuta solo el
+    pipeline de imágenes para esas cartas. El file_id antiguo se mantiene en la
+    caché hasta que la nueva subida sale bien (entonces se sustituye).
+    """
+    workspace_dir = base_dir.parent
+    data_dir = base_dir / "data"
+    run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_log_dir = base_dir / "logs" / f"reprocesar_{run_ts}"
+    run_log_dir.mkdir(parents=True, exist_ok=True)
+    progress_log: List[Dict[str, object]] = []
+    messages: List[str] = []
+
+    def _resultado(status: str) -> Dict[str, object]:
+        return {
+            "status": status,
+            "codigos": codigos,
+            "messages": messages,
+            "progress": progress_log,
+            "logs_dir": str(run_log_dir),
+        }
+
+    _write_step_log(run_log_dir / "01_inicio.log", f"Reprocesado de imagenes: {', '.join(codigos)}\n")
+
+    _emit_progress(progress_log, progress_callback, 10, "backup", "Creando backup de la caché de imágenes")
+    ok, detail = _create_backups(workspace_dir, run_log_dir)
+    messages.append(detail)
+    if not ok:
+        return _resultado("error")
+
+    _emit_progress(progress_log, progress_callback, 20, "limpieza", "Borrando imágenes generadas antes")
+    try:
+        borrados = _borrar_pngs(data_dir, codigos)
+    except OSError as exc:
+        messages.append(f"No se pudieron borrar los PNG anteriores: {exc}")
+        return _resultado("error")
+    _write_step_log(run_log_dir / "02_limpieza.log", f"PNG borrados: {', '.join(borrados) or '-'}\n")
+
+    _emit_progress(progress_log, progress_callback, 40, "imagenes", "Generando y subiendo las imágenes")
+    ok, detail = _run_image_pipeline(workspace_dir, run_log_dir, progress_log, progress_callback, codigos=codigos)
+    messages.append(detail)
+    return _resultado("ok" if ok else "error")
 
 
 def check_soft_update(base_dir: Path) -> Dict[str, object]:

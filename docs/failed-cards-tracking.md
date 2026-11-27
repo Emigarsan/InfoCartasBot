@@ -1,101 +1,61 @@
-# Sistema de Tracking de cartas Fallidas
+# Historial de imágenes con problemas
 
-## Descripción
-El archivo `bot/data/failed_cards.json` registra automáticamente las cartas que fallan durante el proceso de marca de agua. Esto evita que se reintente procesar cartas que siempre fallan (por ejemplo, imágenes corruptas, servidores caídos, etc).
+## Qué es
 
-## Funcionamiento
+`bot/data/failed_cards.json` guarda las cartas cuya imagen no se ha podido generar, subir o usar. Lo gestiona `bot/live_update/historial_imagenes.py`, que comparten:
 
-### Registro Automático
-Cuando `marca_agua_v2.py` falla al procesar una tarjeta, guarda:
-- **Código de tarjeta**: Identificador único (ej: `01001`, `03045`)
-- **Timestamp**: Fecha y hora del error
-- **Motivo del error**: Descripción del problema
+- `bot/data/marca_agua_v2.py`: descarga y marca de agua.
+- `bot/data/telegram_imagenes.py`: subida a Telegram.
+- El bot: los comandos `/fallidas`, `/reprocesar` y `/verificar_imagenes`, y el resumen al final de `/actualizar`.
 
-### Ejemplo de contenido
+**El historial es informativo.** Todas las cartas sin imagen se siguen reintentando en cada `/actualizar`. Sirve para distinguir las que fallan una y otra vez de las que simplemente aún no tienen imagen publicada.
+
+## Estados
+
+| Estado | Cuándo se registra | Qué suele significar |
+|--------|--------------------|----------------------|
+| `no_publicada` | El origen devuelve 404 | La imagen aún no existe. Es normal en cartas recién añadidas |
+| `error` | Fallo de red, HTTP distinto de 404/200, o error al poner la marca de agua | Problema temporal del CDN o imagen corrupta en el origen |
+| `error_subida` | La imagen se generó, pero Telegram rechazó la subida o no respondió | Flood control, red o token |
+| `imagen_rota` | `/verificar_imagenes` comprobó que el `file_id` guardado ya no funciona | Hay que volver a subirla con `/reprocesar` |
+
+Una carta sale del historial en cuanto se resuelve: al generarse bien (`no_publicada` y `error`) o al subirse bien (todos los estados). También salen las cartas que ya no existen en la base de datos.
+
+## Formato
+
 ```json
 {
-  "01234": {
-    "timestamp": "2026-05-04T14:23:45.123456",
-    "error": "HTTP 404"
-  },
-  "05678": {
-    "timestamp": "2026-05-04T14:25:12.654321",
-    "error": "Red: Read timeout"
+  "60035": {
+    "estado": "error",
+    "intentos": 3,
+    "primer_fallo": "2026-11-20T10:00:00",
+    "ultimo_fallo": "2026-11-27T10:00:00",
+    "ultimo_error": "HTTP 403"
   }
 }
 ```
 
-### Cómo funciona en la ejecución
-1. **Carga inicial**: El script carga `failed_cards.json` al iniciar
-2. **Filtrado**: Excluye cartas fallidas de la lista a procesar
-3. **Salto silencioso**: Muestra un icono `⏭️` cuando salta una tarjeta conocida
-4. **Registro de nuevos fallos**: Si una tarjeta falla nuevamente, se actualiza el timestamp
+`intentos` cuenta los fallos seguidos en el mismo estado. Si el estado cambia (por ejemplo, de `error` a `error_subida`), el contador vuelve a 1. Las cartas con 3 o más fallos seguidos, salvo las `no_publicada`, aparecen como **"fallan siempre"** en el resumen de `/actualizar`.
 
-### Salida de consola
-```
-Cartas ya cacheadas: 2840
-Cartas pendientes de procesar: 50
-⏭️  Cartas saltadas por fallos previos: 12
-Cartas a intentar procesar: 38
-```
+El archivo del formato antiguo (`{"código": {"timestamp", "error"}}`) se convierte solo la primera vez que se lee.
 
-## Gestión Manual
+## Comandos de admin
 
-### Para reintentar una tarjeta específica
-1. Abre `bot/data/failed_cards.json`
-2. Busca el código de tarjeta que deseas reintentar
-3. Elimina esa línea (ej: `"01234": {...},`)
-4. Guarda el archivo
-5. Ejecuta `marca_agua_v2.py` nuevamente
+- **`/fallidas`**: lista las cartas del historial agrupadas por estado, con el último error, y da un `/reprocesar ...` listo para copiar.
+- **`/reprocesar <códigos>`**: vuelve a generar y subir la imagen solo de esas cartas, sin tocar los repositorios ni los JSON. Hace antes un backup. El `file_id` antiguo se mantiene hasta que la nueva subida sale bien, así que si falla la carta no queda peor que antes. Si pides una reimpresión (`duplicate_of`), se reprocesa la carta original. Máximo 50 cartas por comando.
+- **`/verificar_imagenes [códigos]`**: pregunta a Telegram (`getFile`) si cada `file_id` guardado sigue siendo válido. Sin códigos, comprueba toda la caché (unas 4000 imágenes, alrededor de un minuto). Las rotas se apuntan como `imagen_rota` y se da el `/reprocesar` para arreglarlas.
 
-### Para limpiar todos los fallos y reintentar
-```bash
-# Opción 1: Eliminar el archivo completamente
-del bot\data\failed_cards.json
+`/actualizar`, `/reprocesar` y `/verificar_imagenes` no pueden ejecutarse a la vez.
 
-# Opción 2: O desde Python
-import os
-os.remove("bot/data/failed_cards.json")
-```
-Luego ejecuta `marca_agua_v2.py` y reintentará todas las cartas.
+## Uso manual (sin el bot)
 
-### Para revisar qué cartas están fallando
-```bash
-# Desde PowerShell
-Get-Content bot/data/failed_cards.json | convertfrom-json | keys
-```
-
-## Errores Comunes
-
-| Error | Causa | Solución |
-|-------|-------|----------|
-| `HTTP 404` | Imagen no existe en CDN | Probablemente es una tarjeta deprecated |
-| `HTTP 429` | Rate limit (demasiadas solicitudes) | Espera y reintenta manualmente después |
-| `Red: Read timeout` | Servidor lento o caído | Reintenta cuando el servidor esté disponible |
-| `Guardar: [PermissionError]` | Carpeta sin permisos | Verifica permisos de `imagenes_con_marca/` |
-| `Procesamiento: [error]` | Error en marca de agua (Pillow) | Podría ser imagen corrupta en CDN |
-
-## Interacción con la actualización en caliente
-
-`bot/live_update/soft_updater.py` (disparado por `/actualizar`) respeta `failed_cards.json`:
-- No modifica el archivo de fallos
-- Simplemente permite que `marca_agua_v2.py` lo gestione durante el paso de regeneración de imágenes
-- Si deseas limpiar fallos antes de una actualización completa, hazlo manualmente antes de ejecutar `/actualizar`
-
-## Ejemplo Completo
+Desde `bot/data`:
 
 ```bash
-# 1. Ejecutar marca_agua_v2.py directamente (o via /actualizar en el bot)
-cd bot/data && python marca_agua_v2.py
-# Salida: "⏭️  Cartas saltadas por fallos previos: 8"
-
-# 2. Revisar qué cartas fallaron
-cat failed_cards.json
-
-# 3. Decidir si reintentar una específica
-# Editar failed_cards.json y eliminar esa entrada
-
-# 4. Ejecutar de nuevo
-python marca_agua_v2.py
+python marca_agua_v2.py              # todas las cartas sin imagen
+python marca_agua_v2.py 50039 60035  # solo esas (aunque ya tengan imagen)
+python telegram_imagenes.py          # sube todas las pendientes
+python telegram_imagenes.py 50039    # sube esa y sustituye su file_id
 ```
 
+`telegram_imagenes.py` necesita las variables `TELEGRAM_BOT_TOKEN` y `TELEGRAM_UPLOAD_CHAT_ID`.

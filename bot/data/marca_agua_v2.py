@@ -1,18 +1,25 @@
+"""Genera las imagenes de las cartas con marca de agua en imagenes_con_marca/.
+
+Uso:
+    python marca_agua_v2.py                 # todas las cartas sin imagen en Telegram
+    python marca_agua_v2.py 50039 60035a    # solo esas cartas (aunque ya tengan imagen)
+"""
 import json
 import requests
-from cachetools import TTLCache
 from io import BytesIO
+from pathlib import Path
 from PIL import Image
 import os
 import sys
 import time
-from datetime import datetime
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-# Configuración de caché
-cache_cartas = TTLCache(maxsize=100, ttl=1800)
+# Historial de fallos compartido con el bot (bot/live_update/historial_imagenes.py)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from live_update import historial_imagenes as historial  # noqa: E402
+
 marca_agua_path = "marca_agua.png"
 IMAGE_URLS = [
     "https://cdn.jsdelivr.net/gh/alaintxu/mc-ocr@main/images/accepted/{codigo}.webp",
@@ -21,7 +28,6 @@ IMAGE_URLS = [
 ]
 REQUEST_TIMEOUT = (10, 60)
 PROGRESS_EVERY = 25
-FAILED_CARDS_FILE = "failed_cards.json"
 
 # Cargar identificadores ya presentes para evitar descargas duplicadas
 def cargar_ids_existentes(path="IC_file_id_cache.json"):
@@ -30,25 +36,24 @@ def cargar_ids_existentes(path="IC_file_id_cache.json"):
             return set(json.load(f).keys())
     return set()
 
-# Registro de fallos de la ultima ejecucion (informativo: no bloquea reintentos)
-def guardar_tarjetas_fallidas(failed_dict, path=FAILED_CARDS_FILE):
-    """Guarda el registro de tarjetas que han fallado en la ejecucion actual."""
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(failed_dict, f, ensure_ascii=False, indent=2)
-    except IOError as e:
-        print(f"⚠️ Error al guardar tarjetas fallidas: {e}", flush=True)
-
-def registrar_fallo_tarjeta(codigo, error_msg, failed_dict):
-    """Registra una tarjeta fallida con timestamp y mensaje de error."""
-    failed_dict[codigo] = {
-        "timestamp": datetime.now().isoformat(),
-        "error": str(error_msg)
-    }
-    guardar_tarjetas_fallidas(failed_dict)
-
 IDS_DESCARGADOS = cargar_ids_existentes()
-TARJETAS_FALLIDAS = {}
+
+# Historial persistente: se reintenta todo igualmente, solo sirve para saber
+# qué cartas fallan de forma repetida y cuáles aún no tienen imagen publicada.
+HISTORIAL = historial.cargar()
+
+
+def guardar_historial():
+    try:
+        historial.guardar(HISTORIAL)
+    except OSError as e:
+        print(f"⚠️ Error al guardar el historial de fallos: {e}", flush=True)
+
+
+def registrar_fallo_tarjeta(codigo, error_msg, estado=historial.ERROR):
+    """Registra un fallo de la carta en el historial y lo guarda en disco."""
+    historial.registrar_fallo(HISTORIAL, codigo, estado, error_msg)
+    guardar_historial()
 
 # Cargar cartas y traducciones desde archivos JSON
 def cargar_datos():
@@ -165,25 +170,22 @@ def obtener_imagen(codigo_carta, tipo):
     try:
         imagen_data, estado = descargar_imagen(codigo_carta)
         if estado == 404:
+            registrar_fallo_tarjeta(codigo_carta, "HTTP 404", historial.NO_PUBLICADA)
             print(f"Imagen aun no publicada para {codigo_carta}, se reintentara en la proxima actualizacion", flush=True)
             return None
         return agregar_marca_agua(imagen_data, marca_agua_path, tipo)
     except requests.RequestException as e:
-        error_msg = f"Red: {str(e)}"
-        registrar_fallo_tarjeta(codigo_carta, error_msg, TARJETAS_FALLIDAS)
+        registrar_fallo_tarjeta(codigo_carta, f"Red: {e}")
         print(f"Error de red al obtener imagen de {codigo_carta}: {e}", flush=True)
         return None
     except Exception as e:
-        error_msg = f"Procesamiento: {str(e)}"
-        registrar_fallo_tarjeta(codigo_carta, error_msg, TARJETAS_FALLIDAS)
+        registrar_fallo_tarjeta(codigo_carta, f"Procesamiento: {e}")
         print(f"Error al obtener imagen de {codigo_carta}: {e}", flush=True)
         return None
 
 def procesar_carta(codigo, tipo):
     info = obtener_info_carta(codigo)
     if not info:
-        error_msg = "Carta no encontrada en base de datos"
-        registrar_fallo_tarjeta(codigo, error_msg, TARJETAS_FALLIDAS)
         print(f"No se encontró información para la carta {codigo}", flush=True)
         return
 
@@ -197,20 +199,31 @@ def procesar_carta(codigo, tipo):
                 f.write(imagen_con_marca)
             elapsed = time.perf_counter() - inicio
             print(f"Imagen guardada: {codigo}.png en {elapsed:.1f}s", flush=True)
+            # La descarga ya funciona; los fallos de subida los gestiona telegram_imagenes.py
+            if historial.registrar_exito(HISTORIAL, codigo, solo_estados=historial.ESTADOS_DE_DESCARGA):
+                guardar_historial()
         except Exception as e:
-            error_msg = f"Guardar: {str(e)}"
-            registrar_fallo_tarjeta(codigo, error_msg, TARJETAS_FALLIDAS)
+            registrar_fallo_tarjeta(codigo, f"Guardar: {e}")
             print(f"Error al guardar la imagen de {codigo}: {e}", flush=True)
     else:
         elapsed = time.perf_counter() - inicio
         print(f"No se pudo obtener la imagen para {codigo} tras {elapsed:.1f}s", flush=True)
 
-def descargar_cartas_con_marca():
+def descargar_cartas_con_marca(codigos_pedidos=None):
     total = len(cartas_por_codigo)
-    pendientes_procesables = [
-        codigo for codigo in sorted(cartas_por_codigo.keys())
-        if codigo not in IDS_DESCARGADOS and "duplicate_of" not in cartas_por_codigo[codigo]
-    ]
+    if codigos_pedidos:
+        desconocidos = [c for c in codigos_pedidos if c not in cartas_por_codigo]
+        if desconocidos:
+            print(f"Codigos que no existen en la base de datos (se ignoran): {', '.join(desconocidos)}", flush=True)
+        pendientes_procesables = [c for c in codigos_pedidos if c in cartas_por_codigo]
+    else:
+        pendientes_procesables = [
+            codigo for codigo in sorted(cartas_por_codigo.keys())
+            if codigo not in IDS_DESCARGADOS and "duplicate_of" not in cartas_por_codigo[codigo]
+        ]
+        # Quitar del historial cartas que ya no existen o que ya tienen imagen
+        if historial.limpiar(HISTORIAL, cartas_por_codigo.keys(), IDS_DESCARGADOS):
+            guardar_historial()
 
     print(f"Iniciando generacion de imagenes: {total} cartas totales", flush=True)
     print(f"Cartas ya cacheadas: {len(IDS_DESCARGADOS)}", flush=True)
@@ -218,7 +231,6 @@ def descargar_cartas_con_marca():
 
     if not pendientes_procesables:
         print("No hay cartas nuevas para procesar.", flush=True)
-        guardar_tarjetas_fallidas(TARJETAS_FALLIDAS)
         return
 
     started = time.perf_counter()
@@ -236,9 +248,9 @@ def descargar_cartas_con_marca():
 
     elapsed = time.perf_counter() - started
     print(f"Finalizado: {processed} procesadas, {elapsed:.1f}s en total", flush=True)
-    guardar_tarjetas_fallidas(TARJETAS_FALLIDAS)
-    if TARJETAS_FALLIDAS:
-        print(f"⚠️  Hay {len(TARJETAS_FALLIDAS)} tarjetas con error en esta ejecucion (ver failed_cards.json). Se reintentaran en la proxima.", flush=True)
+    con_fallo = [c for c in pendientes_procesables if c in HISTORIAL]
+    if con_fallo:
+        print(f"⚠️  {len(con_fallo)} cartas sin imagen en esta ejecucion (ver failed_cards.json). Se reintentaran en la proxima.", flush=True)
 
 if __name__ == "__main__":
-    descargar_cartas_con_marca()
+    descargar_cartas_con_marca([c.strip().lower() for c in sys.argv[1:] if c.strip()])

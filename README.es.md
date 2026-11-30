@@ -25,6 +25,7 @@ Bot de Telegram en modo **inline** que permite a jugadores de Marvel Champions L
 - [Estructura del proyecto](#estructura-del-proyecto)
 - [Puesta en marcha](#puesta-en-marcha)
 - [Ejecución](#ejecución)
+- [Tests](#tests)
 - [Stack técnico](#stack-técnico)
 - [Detalles destacados](#detalles-destacados)
 - [Licencia](#licencia)
@@ -32,7 +33,8 @@ Bot de Telegram en modo **inline** que permite a jugadores de Marvel Champions L
 ## Qué hace
 
 - **Búsqueda inline** con coincidencia difusa e insensible a mayúsculas/acentos (`rapidfuzz`) — tolera errores tipográficos y coincide por nombre completo, parcial o nombre secundario de la carta.
-- **Búsqueda con filtros** vía `/buscar` por tipo, aspecto, rasgo, pack, set y estadísticas (coste, INT, ATQ, DEF, Vida).
+- **Búsqueda con filtros** vía `/buscar` por tipo, aspecto, rasgo, pack, set y estadísticas (coste, INT, ATQ, DEF, Vida), sin importar tildes ni mayúsculas, con rangos (`coste<=2`) y resultados paginados con botones.
+- **Mantenimiento de imágenes** para admins: historial de imágenes que fallan, reprocesado de cartas concretas y verificación de las imágenes ya subidas.
 - **Imágenes de carta con marca de agua**, subidas una vez a Telegram y cacheadas por `file_id` — las búsquedas repetidas reutilizan la subida en caché en vez de volver a enviar la imagen.
 - **Actualización de datos en caliente**: el comando `/actualizar` (solo administradores) descarga datos frescos de cartas/traducciones desde dos repositorios externos y los recarga en el proceso en ejecución, sin reiniciar. Ver [Arquitectura](#arquitectura) para el detalle de ese pipeline.
 
@@ -41,14 +43,19 @@ Bot de Telegram en modo **inline** que permite a jugadores de Marvel Champions L
 | Comando | Quién | Descripción |
 |---|---|---|
 | `@InfoCartas_bot <nombre o código>` | Cualquiera | Consulta inline — desplegable en vivo con las cartas que coinciden mientras escribes, desde cualquier chat |
-| `/buscar filtro=valor, ...` | Cualquiera | Búsqueda con filtros, ej: `/buscar set=SP//dr, tipo=evento, coste=2` |
+| `/buscar filtro=valor, ...` | Cualquiera | Búsqueda con filtros, ej: `/buscar tipo=aliado, aspecto=justicia, coste<=2`. Sin filtros muestra la ayuda |
 | `/ayuda` | Cualquiera | Muestra la lista de comandos |
 | `/mi_id` | Cualquiera | Muestra tu ID de Telegram (útil para añadirte como admin) |
-| `/actualizar` | Admin | Descarga datos frescos de los repos externos y los recarga en caliente, sin reiniciar |
+| `/actualizar` | Admin | Descarga datos frescos de los repos externos y los recarga en caliente, sin reiniciar. Informa de las cartas nuevas y de las imágenes con problemas |
 | `/check_update` | Admin | Comprueba si hay cambios remotos pendientes, sin aplicarlos |
 | `/estado_update` | Admin | Indica si hay una actualización en caliente en curso |
+| `/fallidas` | Admin | Lista las cartas cuya imagen falla (con el último error) |
+| `/reprocesar <códigos>` | Admin | Vuelve a generar y subir la imagen de esas cartas |
+| `/verificar_imagenes [códigos]` | Admin | Comprueba con Telegram que las imágenes guardadas siguen funcionando |
 
-Los administradores se configuran vía la variable de entorno `BOT_ADMIN_IDS` y/o `bot/admin_ids.txt` (ver [`.env.example`](.env.example)).
+Los administradores se configuran vía la variable de entorno `BOT_ADMIN_IDS` y/o `bot/admin_ids.txt` (ver [`.env.example`](.env.example)). Los admins reciben por privado un aviso cuando el bot tiene un error (deben haber abierto antes un chat con el bot).
+
+Opcionalmente, con `TELEGRAM_NEWS_CHAT_ID` el bot anuncia en ese canal o grupo las cartas nuevas tras cada `/actualizar`. Detalles de las imágenes en [docs/failed-cards-tracking.md](docs/failed-cards-tracking.md).
 
 ## Arquitectura
 
@@ -66,10 +73,13 @@ bot/                    Bot de Telegram en ejecución
 │   ├── marca_agua_v2.py         Aplica marca de agua a las imágenes de carta
 │   └── telegram_imagenes.py     Sube imágenes a Telegram y cachea sus file_id
 └── live_update/
-    └── soft_updater.py Actualización en caliente: git pull + regenerar + recargar, sin reiniciar
+    ├── soft_updater.py         Actualización en caliente: git pull + regenerar + recargar, sin reiniciar
+    └── historial_imagenes.py   Historial de imágenes con problemas (failed_cards.json)
 
 pipeline/                Pipeline offline de preparación de datos (genera bot/data/marvelcdb_spanish.json
                          a partir de los dos repos externos, ver ARCHITECTURE.md)
+
+tests/                   Tests automáticos (unittest, sin conexión a Telegram)
 
 docs/                    Documentación adicional
 ```
@@ -89,6 +99,14 @@ cp .env.example .env   # rellena TELEGRAM_BOT_TOKEN y BOT_ADMIN_IDS
 cd bot
 python main.py
 ```
+
+## Tests
+
+```bash
+python -m unittest discover tests
+```
+
+Se ejecutan desde la raíz del repo y no se conectan a Telegram (usan objetos simulados). Además del código, comprueban los datos de `bot/data/`: si fallan justo después de un `/actualizar`, lo más probable es que los datos de origen hayan traído algo raro, por ejemplo una carta cuya ficha no se puede mostrar.
 
 ## Stack técnico
 

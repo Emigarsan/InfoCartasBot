@@ -1,6 +1,5 @@
 import os
 import json
-import requests
 
 # Diccionario con las sustituciones
 REPLACEMENTS = {"<b><i>": "_*", "</i></b>": "*_", "[[": "_", "]]": "_", 

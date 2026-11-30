@@ -23,6 +23,9 @@ backups/
 # Datos/config locales, no parte del codigo fuente del portfolio
 bot/admin_ids.txt
 bot/data/failed_cards.json
+# PNG temporales con marca de agua: se borran al subirlos a Telegram
+bot/data/imagenes_con_marca/
+bot/data/IC_file_id_cache.json.tmp
 pipeline/updated_json/
 pipeline/marvelcdb_spanish.json
 

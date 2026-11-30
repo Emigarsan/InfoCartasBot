@@ -1,11 +1,13 @@
 # =========================================
 # BLOQUE 1: CARGA DE DATOS Y DEFINICIONES
 # =========================================
+import functools
 import html
 import json
 import logging
 import asyncio
 import re
+import secrets
 import unicodedata
 import os
 from pathlib import Path
@@ -14,8 +16,9 @@ from threading import Lock
 from queue import Empty, Queue
 from dotenv import load_dotenv
 from rapidfuzz import process, fuzz
-from telegram import Update, Message, InlineQueryResultPhoto, InputTextMessageContent, InlineQueryResultCachedPhoto, InlineQueryResultArticle
-from telegram.ext import Application, CommandHandler, CallbackContext, InlineQueryHandler
+from telegram import (Update, Message, InputTextMessageContent, InlineQueryResultCachedPhoto,
+                      InlineQueryResultArticle, InlineKeyboardButton, InlineKeyboardMarkup)
+from telegram.ext import Application, CommandHandler, CallbackContext, CallbackQueryHandler, InlineQueryHandler, filters
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from cachetools import TTLCache
 from telegram.constants import ParseMode
@@ -55,9 +58,17 @@ UPDATE_LOCK = Lock()
 # Configuración de logging
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 
-# Configuración de caché para cartas e imágenes
-cache_cartas = TTLCache(maxsize=100, ttl=1800)
-cache_imagenes = TTLCache(maxsize=100, ttl=600)
+# Diccionario para representar las etapas del juego
+etapas = {'I': 1, 'II': 2, 'III': 3, 'IV': 4, 'A': 'A', 'B': 'B'}
+
+
+def normalize(text: str) -> str:
+    """Minúsculas, sin tildes y solo letras/números/espacios: 'Telaraña Ágil' -> 'telarana agil'."""
+    text = text.lower()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\s]", "", text).strip()
+
 
 # Carga los archivos JSON necesarios con datos del juego
 def cargar_datos():
@@ -68,96 +79,82 @@ def cargar_datos():
             datos[archivo] = json.load(f)
     return datos
 
-# Cache de IDs de archivo previamente enviados en Telegram
-with open(BASE_DIR / "data" / "IC_file_id_cache.json", encoding="utf-8") as f:
-    cache_file_ids = json.load(f)
 
-# Diccionarios y estructuras de datos
+def _traducciones(lista: list) -> dict:
+    """{código: nombre} con la entrada vacía '' para cartas sin ese campo."""
+    traduccion = {item["code"]: item["name"] for item in lista}
+    traduccion[""] = ""
+    return traduccion
 
-datos = cargar_datos()
-CARTAS = datos["marvelcdb_spanish.json"]["cartas"]
 
-trad_tipos = {t['code']: t['name'] for t in datos["types.json"]}; trad_tipos[''] = ''
-trad_aspecto = {a['code']: a['name'] for a in datos["factions.json"]}; trad_aspecto[''] = ''
-trad_sets = {s['code']: s['name'] for s in datos["sets.json"]}; trad_sets[''] = ''
-trad_packs = {p['code']: p['name'] for p in datos["packs.json"]}; trad_packs[''] = ''
+def construir_indices(datos: dict) -> dict:
+    """Construye todas las estructuras de búsqueda a partir de los JSON cargados.
 
-cartas_por_nombre = {}
-cartas_por_codigo = {carta['code']: carta for carta in CARTAS if 'code' in carta}
+    Es una función pura (no toca variables globales): así se usa igual al arrancar
+    y al recargar en caliente, y se puede probar sin el bot.
+    """
+    cartas = datos["marvelcdb_spanish.json"]["cartas"]
 
-# Indexa las cartas por nombre, incluyendo nombres secundarios (subname)
-for carta in CARTAS:
-    nombre = carta.get("name", "").lower()
-    if len(nombre) > 2:
-        cartas_por_nombre.setdefault(nombre, []).append(carta)
-    if "subname" in carta:
-        nombre_sub = f"{nombre} {carta['subname'].lower()}"
-        cartas_por_nombre.setdefault(nombre_sub, []).append(carta)
+    # Indexa las cartas por nombre, incluyendo nombres secundarios (subname)
+    por_nombre: dict = {}
+    for carta in cartas:
+        nombre = carta.get("name", "").lower()
+        if len(nombre) > 2:
+            por_nombre.setdefault(nombre, []).append(carta)
+        if "subname" in carta:
+            nombre_sub = f"{nombre} {carta['subname'].lower()}"
+            por_nombre.setdefault(nombre_sub, []).append(carta)
 
-# Diccionario para representar las etapas del juego
-etapas = {'I': 1, 'II': 2, 'III': 3, 'IV': 4, 'A': 'A', 'B': 'B'}
+    # Versión normalizada (sin tildes ni signos) de los nombres, para buscar
+    por_nombre_norm: dict = {}
+    for nombre, lista in por_nombre.items():
+        por_nombre_norm.setdefault(normalize(nombre), []).extend(lista)
 
-# Preprocesamiento: crea una versión normalizada de nombres de cartas
-cartas_por_nombre_norm = {}
-def normalize(text: str) -> str:
-    text = text.lower()
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return re.sub(r"[^a-z0-9\s]", "", text).strip()
+    return {
+        "datos": datos,
+        "CARTAS": cartas,
+        "trad_tipos": _traducciones(datos["types.json"]),
+        "trad_aspecto": _traducciones(datos["factions.json"]),
+        "trad_sets": _traducciones(datos["sets.json"]),
+        "trad_packs": _traducciones(datos["packs.json"]),
+        "cartas_por_nombre": por_nombre,
+        "cartas_por_codigo": {carta["code"]: carta for carta in cartas if "code" in carta},
+        "cartas_por_nombre_norm": por_nombre_norm,
+    }
 
-for nombre, cartas in cartas_por_nombre.items():
-    clave = normalize(nombre)
-    cartas_por_nombre_norm.setdefault(clave, []).extend(cartas)
+
+def recargar_cache_file_ids() -> None:
+    """Carga los file_id de Telegram de las imágenes ya subidas."""
+    global cache_file_ids
+    with open(BASE_DIR / "data" / "IC_file_id_cache.json", encoding="utf-8") as f:
+        cache_file_ids = json.load(f)
 
 
 def recargar_datos_en_memoria() -> None:
-    """Recarga datos y cache en memoria sin reiniciar el proceso del bot."""
-    global datos
-    global CARTAS
-    global trad_tipos
-    global trad_aspecto
-    global trad_sets
-    global trad_packs
-    global cartas_por_nombre
-    global cartas_por_codigo
-    global cartas_por_nombre_norm
+    """Carga (o recarga en caliente) datos, índices y caché de imágenes sin reiniciar el bot.
+
+    Todo se construye primero en variables locales y se asigna al final, para que
+    si algo falla a mitad (JSON roto...) el bot siga con los datos anteriores.
+    """
+    global datos, CARTAS, trad_tipos, trad_aspecto, trad_sets, trad_packs
+    global cartas_por_nombre, cartas_por_codigo, cartas_por_nombre_norm
+
+    indices = construir_indices(cargar_datos())
     recargar_cache_file_ids()
 
-    nuevos_datos = cargar_datos()
-    nuevas_cartas = nuevos_datos["marvelcdb_spanish.json"]["cartas"]
-    nuevos_tipos = {t["code"]: t["name"] for t in nuevos_datos["types.json"]}
-    nuevos_tipos[""] = ""
-    nuevos_aspectos = {a["code"]: a["name"] for a in nuevos_datos["factions.json"]}
-    nuevos_aspectos[""] = ""
-    nuevos_sets = {s["code"]: s["name"] for s in nuevos_datos["sets.json"]}
-    nuevos_sets[""] = ""
-    nuevos_packs = {p["code"]: p["name"] for p in nuevos_datos["packs.json"]}
-    nuevos_packs[""] = ""
+    datos = indices["datos"]
+    CARTAS = indices["CARTAS"]
+    trad_tipos = indices["trad_tipos"]
+    trad_aspecto = indices["trad_aspecto"]
+    trad_sets = indices["trad_sets"]
+    trad_packs = indices["trad_packs"]
+    cartas_por_nombre = indices["cartas_por_nombre"]
+    cartas_por_codigo = indices["cartas_por_codigo"]
+    cartas_por_nombre_norm = indices["cartas_por_nombre_norm"]
 
-    nuevas_cartas_por_nombre = {}
-    nuevas_cartas_por_codigo = {carta["code"]: carta for carta in nuevas_cartas if "code" in carta}
-    for carta in nuevas_cartas:
-        nombre = carta.get("name", "").lower()
-        if len(nombre) > 2:
-            nuevas_cartas_por_nombre.setdefault(nombre, []).append(carta)
-        if "subname" in carta:
-            nombre_sub = f"{nombre} {carta['subname'].lower()}"
-            nuevas_cartas_por_nombre.setdefault(nombre_sub, []).append(carta)
 
-    nuevas_norm = {}
-    for nombre, cartas in nuevas_cartas_por_nombre.items():
-        clave = normalize(nombre)
-        nuevas_norm.setdefault(clave, []).extend(cartas)
-
-    datos = nuevos_datos
-    CARTAS = nuevas_cartas
-    trad_tipos = nuevos_tipos
-    trad_aspecto = nuevos_aspectos
-    trad_sets = nuevos_sets
-    trad_packs = nuevos_packs
-    cartas_por_nombre = nuevas_cartas_por_nombre
-    cartas_por_codigo = nuevas_cartas_por_codigo
-    cartas_por_nombre_norm = nuevas_norm
+# Carga inicial al arrancar
+recargar_datos_en_memoria()
 
 # ====================================================
 # BLOQUE 2: FUNCIONES AUXILIARES (AYUDA, MENSAJES)
@@ -181,9 +178,10 @@ async def ayuda(update: Update, context: CallbackContext):
     
     Ejemplo: *@InfoCartas_bot* Vengadores
     
-- */buscar* filtro=valor - Filtros por tipo, aspecto, rasgo, pack, set, coste, INT, ATQ, DEF y/o Vida, separado por comas.
+- */buscar* filtro=valor - Filtros por tipo, aspecto, rasgo, pack, set, coste, INT, ATQ, DEF y/o Vida, separado por comas. No importan tildes ni mayúsculas y vale parte del nombre. Los números admiten <, >, <=, >= y != (coste=x para coste variable).
 
-    Ejemplo: /buscar set=SP//dr, tipo=evento, coste=2
+    Ejemplo: /buscar set=SP//dr, tipo=evento, coste<=2
+    Escribe solo /buscar para ver todas las opciones.
 
 - */ayuda* - Muestra esta ayuda.
 - */mi_id* - Muestra tu ID de Telegram.
@@ -194,9 +192,7 @@ async def ayuda(update: Update, context: CallbackContext):
 - */fallidas* - (Admin) Cartas con problemas de imagen (errores repetidos, no publicadas...).
 - */reprocesar* códigos - (Admin) Vuelve a generar y subir la imagen de esas cartas.
 - */verificar_imagenes* [códigos] - (Admin) Comprueba que las imágenes guardadas siguen funcionando.'''
-    msg = await update.message.reply_text(mensaje, parse_mode="Markdown", )
-    asyncio.create_task(auto_delete_message(msg, 60))
-    await update.message.delete()
+    await responder_temporal(update, mensaje, 60, parse_mode=ParseMode.MARKDOWN)
 
 
 TELEGRAM_MAX_LEN = 4096
@@ -218,6 +214,21 @@ def recortar_texto(texto: str, limite: int = TELEGRAM_MAX_LEN - 96) -> str:
 async def editar_estado(msg: Message, texto: str) -> None:
     """edit_text seguro: recorta a la longitud máxima de Telegram."""
     await msg.edit_text(recortar_texto(texto))
+
+
+async def borrar_comando(update: Update) -> None:
+    """Borra el mensaje del comando del usuario (si el bot tiene permiso para ello)."""
+    try:
+        await update.message.delete()
+    except BadRequest as e:
+        logging.warning("No se pudo borrar el comando: %s", e)
+
+
+async def responder_temporal(update: Update, texto: str, segundos: int = 10, parse_mode=None) -> None:
+    """Responde con un mensaje que se borra solo y elimina el comando del usuario."""
+    msg = await update.message.reply_text(recortar_texto(texto), parse_mode=parse_mode)
+    asyncio.create_task(auto_delete_message(msg, segundos))
+    await borrar_comando(update)
 
 
 # Evita avisar a los admins varias veces del mismo error en poco tiempo
@@ -285,6 +296,17 @@ def usuario_autorizado(update: Update) -> bool:
     return user.id in BOT_ADMIN_IDS
 
 
+def solo_admin(funcion):
+    """Decorador para comandos de admin: si no lo es, responde 'sin permisos' y no ejecuta nada."""
+    @functools.wraps(funcion)
+    async def envoltura(update: Update, context: CallbackContext):
+        if not usuario_autorizado(update):
+            await responder_temporal(update, "No tienes permisos para este comando.")
+            return None
+        return await funcion(update, context)
+    return envoltura
+
+
 async def ejecutar_con_progreso(status_msg: Message, texto_inicial: str, nombre: str, funcion, *args) -> dict:
     """Ejecuta una función del updater en un hilo y va editando status_msg con su progreso.
 
@@ -319,19 +341,83 @@ async def ejecutar_con_progreso(status_msg: Message, texto_inicial: str, nombre:
     return await tarea
 
 
+# Aviso de cartas nuevas tras /actualizar (opcional: solo si se configura el chat)
+MAX_CARTAS_NUEVAS_ANUNCIABLES = 400   # más que esto suele ser un cambio de formato, no un pack nuevo
+
+
+def chat_de_novedades():
+    """Chat donde anunciar cartas nuevas (TELEGRAM_NEWS_CHAT_ID), o None si no está configurado.
+
+    Admite un id numérico (-100123...) o un @canal.
+    """
+    valor = os.getenv("TELEGRAM_NEWS_CHAT_ID", "").strip()
+    if not valor:
+        return None
+    return int(valor) if valor.lstrip("-").isdigit() else valor
+
+
+def detectar_cartas_nuevas(codigos_antes: set, cartas: list) -> tuple[list[dict], list[dict]]:
+    """Compara con los códigos de antes de recargar. Devuelve (cartas nuevas, reimpresiones nuevas)."""
+    nuevas = [c for c in cartas if c.get("code") and c["code"] not in codigos_antes]
+    originales = [c for c in nuevas if "duplicate_of" not in c]
+    reimpresiones = [c for c in nuevas if "duplicate_of" in c]
+    return originales, reimpresiones
+
+
+def texto_cartas_nuevas(nuevas: list[dict], reimpresiones: list[dict], packs: dict) -> str:
+    """Texto (sin formato) con las cartas nuevas agrupadas por pack.
+
+    Si la lista completa no cabe en un mensaje, solo se indica cuántas hay por pack.
+    """
+    por_pack: dict[str, list[dict]] = {}
+    for carta in nuevas:
+        por_pack.setdefault(packs.get(carta.get("pack_code", ""), "") or "Sin pack", []).append(carta)
+
+    cabecera = f"🆕 Cartas nuevas: {len(nuevas)}"
+    if reimpresiones:
+        cabecera += f" (+{len(reimpresiones)} reimpresiones)"
+
+    detalle = [cabecera]
+    for pack, cartas in por_pack.items():
+        detalle.append(f"\n📦 {pack} ({len(cartas)})")
+        detalle.extend(f"• {c.get('name', '?')} ({c['code']})" for c in cartas)
+    texto = "\n".join(detalle)
+    if len(texto) <= TELEGRAM_MAX_LEN - 96:
+        return texto
+
+    resumido = [cabecera] + [f"📦 {pack}: {len(cartas)} cartas" for pack, cartas in por_pack.items()]
+    return recortar_texto("\n".join(resumido))
+
+
+async def avisar_cartas_nuevas(bot, codigos_antes: set) -> str:
+    """Tras recargar datos, anuncia las cartas nuevas. Devuelve una línea para el resumen de admins."""
+    nuevas, reimpresiones = detectar_cartas_nuevas(codigos_antes, CARTAS)
+    if not nuevas and not reimpresiones:
+        return "Cartas nuevas: ninguna."
+
+    resumen = f"Cartas nuevas: {len(nuevas)}" + (f" (+{len(reimpresiones)} reimpresiones)" if reimpresiones else "")
+    chat = chat_de_novedades()
+    if chat is None:
+        return resumen + ". (Configura TELEGRAM_NEWS_CHAT_ID para anunciarlas en un canal o grupo.)"
+    if len(nuevas) + len(reimpresiones) > MAX_CARTAS_NUEVAS_ANUNCIABLES:
+        return (resumen + f". NO se han anunciado: son más de {MAX_CARTAS_NUEVAS_ANUNCIABLES}, "
+                "probablemente un cambio de formato de los datos y no un pack nuevo.")
+    if not nuevas:
+        return resumen + ". Solo hay reimpresiones: no se anuncian."
+    try:
+        await bot.send_message(chat, texto_cartas_nuevas(nuevas, reimpresiones, trad_packs))
+        return resumen + f". Anunciadas en {chat}."
+    except Exception as e:  # nunca debe romper la actualización
+        logging.warning("No se pudieron anunciar las cartas nuevas en %s: %s", chat, e)
+        return resumen + f". ⚠️ No se pudieron anunciar en {chat}: {e}"
+
+
+@solo_admin
 async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
     """Ejecuta actualización en caliente y recarga datos en memoria si hubo cambios."""
-    if not usuario_autorizado(update):
-        msg = await update.message.reply_text("No tienes permisos para este comando.", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
-        return
-
     acquired = UPDATE_LOCK.acquire(blocking=False)
     if not acquired:
-        msg = await update.message.reply_text("Ya hay una actualización en curso. Espera a que termine.", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
+        await responder_temporal(update, "Ya hay una actualización en curso. Espera a que termine.")
         return
 
     force_update = bool(context.args and context.args[0].strip().lower() in {"force", "forzar", "--force", "-f"})
@@ -353,10 +439,13 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
             return
 
         if result["changes_applied"]:
+            codigos_antes = set(cartas_por_codigo)
             recargar_datos_en_memoria()
+            linea_nuevas = await avisar_cartas_nuevas(context.bot, codigos_antes)
             resumen = [
                 "Actualización completada y datos recargados en memoria.",
                 f"Repositorios actualizados: {', '.join(result['updated_repos'])}",
+                linea_nuevas,
             ]
             if result["messages"]:
                 resumen.append("Ultimo detalle: " + result["messages"][-1])
@@ -369,23 +458,18 @@ async def actualizar_servidor(update: Update, context: CallbackContext) -> None:
                 resumen.append(f"Logs: {result['logs_dir']}")
             await editar_estado(status_msg, "\n".join(resumen))
         else:
-            await status_msg.edit_text("No se detectaron cambios en los repositorios. No se recargaron datos. Usa /actualizar force para forzar ejecución.")
+            await editar_estado(status_msg, "No se detectaron cambios en los repositorios. No se recargaron datos. Usa /actualizar force para forzar ejecución.")
     except Exception as e:
         logging.exception("Fallo en actualización en caliente")
         await editar_estado(status_msg, f"Error inesperado al actualizar: {e}")
     finally:
         UPDATE_LOCK.release()
-        await update.message.delete()
+        await borrar_comando(update)
 
 
+@solo_admin
 async def estado_actualizacion(update: Update, context: CallbackContext) -> None:
     """Muestra estado rápido de configuración de actualización en caliente."""
-    if not usuario_autorizado(update):
-        msg = await update.message.reply_text("No tienes permisos para este comando.", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
-        return
-
     estado_lock = "en curso" if UPDATE_LOCK.locked() else "inactiva"
     mensaje = (
         "Estado de actualización en caliente:\n"
@@ -397,39 +481,32 @@ async def estado_actualizacion(update: Update, context: CallbackContext) -> None
         f"- Logs updates: {LOGS_DIR}\n"
         f"- Base dir: {BASE_DIR}"
     )
-    msg = await update.message.reply_text(mensaje, )
-    asyncio.create_task(auto_delete_message(msg, 20))
-    await update.message.delete()
+    await responder_temporal(update, mensaje, 20)
 
 
+@solo_admin
 async def check_actualizacion(update: Update, context: CallbackContext) -> None:
     """Comprueba si hay cambios remotos sin ejecutar la actualización completa."""
-    if not usuario_autorizado(update):
-        msg = await update.message.reply_text("No tienes permisos para este comando.", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
-        return
-
     status_msg = await update.message.reply_text("Comprobando cambios remotos...", )
     try:
         result = await asyncio.to_thread(check_soft_update, BASE_DIR)
         if result["status"] == "error":
             texto = "Error al comprobar cambios:\n" + "\n".join(result["messages"][-5:])
-            await status_msg.edit_text(texto)
+            await editar_estado(status_msg, texto)
             return
 
         if result["changes_detected"]:
             texto = "Hay cambios pendientes en:\n"
             texto += "\n".join(f"- {repo}" for repo in result["repos_with_changes"])
             texto += "\n\nUsa /actualizar para aplicarlos y recargar en memoria."
-            await status_msg.edit_text(texto)
+            await editar_estado(status_msg, texto)
         else:
-            await status_msg.edit_text("No hay cambios remotos en los repositorios configurados.")
+            await editar_estado(status_msg, "No hay cambios remotos en los repositorios configurados.")
     except Exception as e:
         logging.exception("Fallo en check de actualización")
-        await status_msg.edit_text(f"Error inesperado al comprobar cambios: {e}")
+        await editar_estado(status_msg, f"Error inesperado al comprobar cambios: {e}")
     finally:
-        await update.message.delete()
+        await borrar_comando(update)
 
 
 # ==========================================================
@@ -438,16 +515,6 @@ async def check_actualizacion(update: Update, context: CallbackContext) -> None:
 
 MAX_CODIGOS_REPROCESAR = 50
 CONCURRENCIA_VERIFICACION = 8
-
-
-async def responder_temporal(update: Update, texto: str, segundos: int = 10) -> None:
-    """Responde con un mensaje que se borra solo y elimina el comando del usuario."""
-    msg = await update.message.reply_text(recortar_texto(texto))
-    asyncio.create_task(auto_delete_message(msg, segundos))
-    try:
-        await update.message.delete()
-    except BadRequest as e:
-        logging.warning("No se pudo borrar el comando: %s", e)
 
 
 def parsear_codigos(args) -> tuple[list[str], list[str], dict[str, str]]:
@@ -483,18 +550,9 @@ def nombre_carta(codigo: str) -> str:
     return carta.get("name", "?")
 
 
-def recargar_cache_file_ids() -> None:
-    global cache_file_ids
-    with open(BASE_DIR / "data" / "IC_file_id_cache.json", encoding="utf-8") as f:
-        cache_file_ids = json.load(f)
-
-
+@solo_admin
 async def reprocesar(update: Update, context: CallbackContext) -> None:
     """/reprocesar <códigos>: vuelve a generar y subir la imagen de cartas concretas."""
-    if not usuario_autorizado(update):
-        await responder_temporal(update, "No tienes permisos para este comando.")
-        return
-
     codigos, invalidos, redirigidos = parsear_codigos(context.args)
     if not codigos:
         texto = "Uso: /reprocesar <código> [código ...]\nEjemplo: /reprocesar 50039 60035"
@@ -544,18 +602,12 @@ async def reprocesar(update: Update, context: CallbackContext) -> None:
         await editar_estado(status_msg, f"Error inesperado al reprocesar: {e}")
     finally:
         UPDATE_LOCK.release()
-        try:
-            await update.message.delete()
-        except BadRequest:
-            pass
+        await borrar_comando(update)
 
 
+@solo_admin
 async def fallidas(update: Update, context: CallbackContext) -> None:
     """/fallidas: lista las cartas con problemas de imagen según el historial."""
-    if not usuario_autorizado(update):
-        await responder_temporal(update, "No tienes permisos para este comando.")
-        return
-
     hist = historial_imagenes.cargar()
     if not hist:
         await responder_temporal(update, "No hay cartas con problemas de imagen registradas. 🎉", 30)
@@ -597,12 +649,9 @@ async def fallidas(update: Update, context: CallbackContext) -> None:
     await responder_temporal(update, "\n".join(lineas), 300)
 
 
+@solo_admin
 async def verificar_imagenes(update: Update, context: CallbackContext) -> None:
     """/verificar_imagenes [códigos]: comprueba con Telegram que los file_id guardados siguen funcionando."""
-    if not usuario_autorizado(update):
-        await responder_temporal(update, "No tienes permisos para este comando.")
-        return
-
     if context.args:
         codigos, invalidos, _ = parsear_codigos(context.args)
         if not codigos:
@@ -679,24 +728,17 @@ async def verificar_imagenes(update: Update, context: CallbackContext) -> None:
         await editar_estado(status_msg, f"Error inesperado al verificar: {e}")
     finally:
         UPDATE_LOCK.release()
-        try:
-            await update.message.delete()
-        except BadRequest:
-            pass
+        await borrar_comando(update)
 
 
 async def mi_id(update: Update, context: CallbackContext) -> None:
     """Devuelve el ID de Telegram del usuario que ejecuta el comando."""
     user = update.effective_user
     if not user:
-        msg = await update.message.reply_text("No pude obtener tu ID.")
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
+        await responder_temporal(update, "No pude obtener tu ID.")
         return
 
-    msg = await update.message.reply_text(f"Tu Telegram ID es: {user.id}")
-    asyncio.create_task(auto_delete_message(msg, 30))
-    await update.message.delete()
+    await responder_temporal(update, f"Tu Telegram ID es: {user.id}", 30)
 
 MARCADORES_A_HTML = {"*": "b", "_": "i"}
 SEPARADOR_HR = "-" * 42
@@ -766,24 +808,27 @@ def extraer_nombre_etapa(nombre_carta, etapas):
         return nombre_carta[:match.start()].strip().lower(), etapas.get(match.group().strip())
     return nombre_carta.lower(), None
 
+def _anadir_sin_repetir(cartas, coincidencias, seen) -> None:
+    """Añade las cartas que no estén ya en 'seen' (identificadas por su código, que es único)."""
+    for carta in cartas:
+        clave = carta.get("code") or id(carta)
+        if clave not in seen:
+            seen.add(clave)
+            coincidencias.append(carta)
+
+
 def buscar_coincidencias_exactas(nombre_base, cartas_por_nombre_norm, seen):
     """Primero busca substring directo, luego fuzzy con token_set_ratio."""
     nombre_base_norm = normalize(nombre_base)
     coincidencias = []
     for clave_norm, lista in cartas_por_nombre_norm.items():
         if nombre_base_norm in clave_norm:
-            for carta in lista:
-                key = json.dumps(carta, sort_keys=True)
-                if key not in seen:
-                    seen.add(key); coincidencias.append(carta)
+            _anadir_sin_repetir(lista, coincidencias, seen)
     if not coincidencias:
         mejores = process.extract(nombre_base_norm, list(cartas_por_nombre_norm.keys()), scorer=fuzz.token_set_ratio, limit=10)
         for match, score, _ in mejores:
             if score >= 90:
-                for carta in cartas_por_nombre_norm[match]:
-                    key = json.dumps(carta, sort_keys=True)
-                    if key not in seen:
-                        seen.add(key); coincidencias.append(carta)
+                _anadir_sin_repetir(cartas_por_nombre_norm[match], coincidencias, seen)
     return coincidencias
 
 def buscar_coincidencias_relajadas(nombre_base, cartas_por_nombre_norm, seen):
@@ -792,21 +837,38 @@ def buscar_coincidencias_relajadas(nombre_base, cartas_por_nombre_norm, seen):
     coincidencias = []
     for clave_norm, lista in cartas_por_nombre_norm.items():
         if nombre_base_norm in clave_norm:
-            for carta in lista:
-                key = json.dumps(carta, sort_keys=True)
-                if key not in seen:
-                    seen.add(key); coincidencias.append(carta)
+            _anadir_sin_repetir(lista, coincidencias, seen)
     mejores = process.extract(nombre_base_norm, list(cartas_por_nombre_norm.keys()), scorer=fuzz.partial_ratio, limit=10)
     for match, score, _ in mejores:
         if score >= 80:
-            for carta in cartas_por_nombre_norm[match]:
-                key = json.dumps(carta, sort_keys=True)
-                if key not in seen:
-                    seen.add(key); coincidencias.append(carta)
+            _anadir_sin_repetir(cartas_por_nombre_norm[match], coincidencias, seen)
     return coincidencias
 
+NUMERO_A_ROMANO = {1: "I", 2: "II", 3: "III", 4: "IV"}
+ETAPAS_EN_TITULO = {"I", "II", "III", "IV", "A", "B"}
+
+
+def forma_etapa(valor) -> str:
+    """Etapa en forma comparable: 2, '2' y 'II' -> 'II'; 'a' -> 'A'; None -> ''.
+
+    Los datos han guardado la etapa como número y ahora como texto romano;
+    aceptar ambos evita que la búsqueda por etapa deje de funcionar si vuelve a cambiar.
+    """
+    if valor is None or isinstance(valor, bool):
+        return ""
+    if isinstance(valor, int):
+        return NUMERO_A_ROMANO.get(valor, str(valor))
+    texto = str(valor).strip().upper()
+    if texto.isdigit():
+        return NUMERO_A_ROMANO.get(int(texto), texto)
+    return texto
+
+
 def filtrar_por_etapa(coincidencias, etapa):
-    return [c for c in coincidencias if c.get("stage") == etapa] if etapa else coincidencias
+    if not etapa:
+        return coincidencias
+    buscada = forma_etapa(etapa)
+    return [c for c in coincidencias if forma_etapa(c.get("stage")) == buscada]
 
 def cartas_multiples_buscar(codigo, lista):
     """Expande a cartas con varias caras a/b/c/d."""
@@ -845,13 +907,15 @@ def codigo_carta_duplicados(codigo):
     return obtener_codigo_carta(carta) if carta else codigo
 
 def comprobar_villano(carta):
-    fases = {"1": "I", "2": "II", "3": "III", "4": "IV", "A": "A", "B": "B", "sin": ""}
+    """Título de la carta con su etapa (Rino II) y, en villanos especiales, su rasgo distintivo."""
     nombre = carta['name']
-    stage = fases.get(str(carta.get('stage', 'sin')))
+    etapa = forma_etapa(carta.get('stage'))
+    stage = etapa if etapa in ETAPAS_EN_TITULO else ""
+    rasgos = [r.strip() for r in carta.get('traits', '').split('.')]
     if nombre == "Espiral":
-        return f"{nombre} {stage} {carta['traits'].split('.')[0]}"
-    elif nombre in ["El Coleccionista", "Barón Zemo"] and stage in ["A", "B"]:
-        return f"{nombre} {stage} {carta['traits'].split('.')[1]}"
+        return " ".join(p for p in (nombre, stage, rasgos[0]) if p)
+    elif nombre in ["El Coleccionista", "Barón Zemo"] and stage in ["A", "B"] and len(rasgos) > 1:
+        return " ".join(p for p in (nombre, stage, rasgos[1]) if p)
     return f"{nombre} {stage}" if stage else nombre
 
 def obtener_info_carta(codigo):
@@ -977,74 +1041,240 @@ async def inline_query_handler(update: Update, context: CallbackContext) -> None
 # BLOQUE 5: BÚSQUEDA POR FILTROS Y CUMPLIMIENTO
 # ===================================================
 
+CARTAS_POR_PAGINA = 10
+SEGUNDOS_BUSQUEDA_UNA_PAGINA = 40      # como antes
+SEGUNDOS_BUSQUEDA_PAGINADA = 180       # más tiempo para poder pasar páginas
+VALOR_X = -1                           # en los datos, coste/estadística "X" se guarda como -1
+
+# Filtros de texto: nombre del filtro -> (campo de la carta, diccionario de traducción global)
+FILTROS_TEXTO = {
+    "tipo": ("type_code", "trad_tipos"),
+    "aspecto": ("faction_code", "trad_aspecto"),
+    "set": ("set_code", "trad_sets"),
+    "pack": ("pack_code", "trad_packs"),
+}
+FILTROS_NUMERICOS = {"coste": "cost", "atq": "attack", "int": "thwart", "def": "defense", "vida": "health"}
+ALIAS_FILTROS = {"rasgos": "rasgo", "ataque": "atq", "defensa": "def", "intervencion": "int"}
+OPERADORES = {"=", "!=", "<", ">", "<=", ">="}
+SIMBOLOS_OPERADOR = {"=": "=", "!=": "≠", "<": "<", ">": ">", "<=": "≤", ">=": "≥"}
+_FILTRO_RE = re.compile(r"^\s*([^\s<>=!]+)\s*(<=|>=|!=|=|<|>)\s*(.*?)\s*$")
+
+AYUDA_BUSCAR = (
+    "Uso: /buscar filtro=valor, filtro=valor...\n\n"
+    "Filtros de texto: tipo, aspecto, rasgo, set, pack\n"
+    "  · Sin importar tildes ni mayúsculas; vale una parte del nombre.\n"
+    "  · Operadores: = y != (distinto).\n"
+    "Filtros numéricos: coste, atq, int, def, vida\n"
+    "  · Operadores: =, !=, <, >, <=, >=\n"
+    "  · Usa X para coste variable (coste=x).\n\n"
+    "Ejemplos:\n"
+    "/buscar tipo=aliado, aspecto=justicia, coste<=2\n"
+    "/buscar rasgo=vengador, atq>=2\n"
+    "/buscar set=sp//dr, tipo=evento"
+)
+
+# Búsquedas recientes, para poder pasar de página con los botones (se pierden al reiniciar)
+BUSQUEDAS_RECIENTES = TTLCache(maxsize=500, ttl=1800)
+
+
+class ErrorFiltro(ValueError):
+    """Filtro de /buscar mal escrito; el mensaje se muestra tal cual al usuario."""
+
+
+def clave_texto(texto) -> str:
+    """Forma comparable de un nombre: sin tildes, signos, mayúsculas ni espacios repetidos."""
+    return " ".join(normalize(str(texto)).split())
+
+
+def rasgos_de(carta) -> list[str]:
+    """Rasgos de la carta en forma comparable ('S.H.I.E.L.D. Soldado.' -> ['shield', 'soldado'])."""
+    return [clave_texto(r) for r in carta.get("traits", "").split(". ") if clave_texto(r)]
+
+
+def parsear_filtros(texto: str) -> list[tuple[str, str, str]]:
+    """'tipo=aliado, coste<=2' -> [('tipo', '=', 'aliado'), ('coste', '<=', '2')]."""
+    texto = texto.replace("≤", "<=").replace("≥", ">=").replace("==", "=")
+    filtros = []
+    for parte in texto.split(","):
+        if not parte.strip():
+            continue
+        coincidencia = _FILTRO_RE.match(parte)
+        if not coincidencia or not coincidencia.group(3):
+            raise ErrorFiltro(f"No entiendo '{parte.strip()}'. Escribe filtro=valor, por ejemplo tipo=aliado.")
+        nombre, operador, valor = coincidencia.groups()
+        nombre = clave_texto(nombre)
+        nombre = ALIAS_FILTROS.get(nombre, nombre)
+        if nombre not in FILTROS_TEXTO and nombre not in FILTROS_NUMERICOS and nombre != "rasgo":
+            validos = ", ".join([*FILTROS_TEXTO, "rasgo", *FILTROS_NUMERICOS])
+            raise ErrorFiltro(f"No existe el filtro '{nombre}'. Filtros válidos: {validos}.")
+        if nombre not in FILTROS_NUMERICOS and operador not in ("=", "!="):
+            raise ErrorFiltro(f"El filtro '{nombre}' es de texto: solo admite = o !=.")
+        filtros.append((nombre, operador, valor))
+    if not filtros:
+        raise ErrorFiltro("Debes indicar al menos un filtro.")
+    return filtros
+
+
+def _resolver_valor_texto(nombre: str, valor: str, candidatos: dict[str, str]) -> tuple[set[str], list[str]]:
+    """Decide qué nombres acepta un filtro de texto.
+
+    candidatos: {clave comparable: nombre visible}. Primero se busca coincidencia
+    exacta (sin tildes/mayúsculas); si no hay, nombres que contengan el valor.
+    Si tampoco, error con sugerencias. Devuelve (claves aceptadas, nombres visibles).
+    """
+    buscado = clave_texto(valor)
+    exactos = {c for c in candidatos if c == buscado}
+    aceptados = exactos or {c for c in candidatos if buscado and buscado in c}
+    if not aceptados:
+        sugerencias = process.extract(buscado, list(candidatos), scorer=fuzz.WRatio, limit=3)
+        parecidos = [candidatos[c] for c, puntos, _ in sugerencias if puntos >= 60]
+        texto = f"No conozco ningún {nombre} '{valor}'."
+        if parecidos:
+            texto += " ¿Quizás: " + ", ".join(parecidos) + "?"
+        raise ErrorFiltro(texto)
+    return aceptados, sorted(candidatos[c] for c in aceptados)
+
+
+def _comparar(operador: str, a: int, b: int) -> bool:
+    return {"=": a == b, "!=": a != b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[operador]
+
+
+def construir_condiciones(filtros: list[tuple[str, str, str]]) -> tuple[list, list[str]]:
+    """Convierte los filtros en funciones carta -> bool y en una descripción legible."""
+    condiciones, descripcion = [], []
+    for nombre, operador, valor in filtros:
+        simbolo = SIMBOLOS_OPERADOR[operador]
+        if nombre in FILTROS_TEXTO or nombre == "rasgo":
+            if nombre == "rasgo":
+                candidatos = {}
+                for carta in CARTAS:
+                    for r in carta.get("traits", "").split(". "):
+                        if clave_texto(r):
+                            candidatos.setdefault(clave_texto(r), r.strip().rstrip("."))
+                aceptados, visibles = _resolver_valor_texto(nombre, valor, candidatos)
+                cumple = (lambda c, ok=aceptados: any(r in ok for r in rasgos_de(c)))
+            else:
+                campo, nombre_traduccion = FILTROS_TEXTO[nombre]
+                traduccion = globals()[nombre_traduccion]
+                candidatos = {clave_texto(n): n for n in traduccion.values() if n}
+                aceptados, visibles = _resolver_valor_texto(nombre, valor, candidatos)
+                cumple = (lambda c, ok=aceptados, campo=campo, tr=traduccion:
+                          clave_texto(tr.get(c.get(campo, ""), "")) in ok)
+            if operador == "!=":
+                cumple = (lambda c, f=cumple: not f(c))
+            descripcion.append(f"{nombre} {simbolo} {' | '.join(visibles)}")
+        else:
+            campo = FILTROS_NUMERICOS[nombre]
+            valor_min = valor.strip().lower()
+            if operador == "=" and valor_min == "x":
+                cumple = (lambda c, campo=campo: c.get(campo) == VALOR_X)
+            elif operador == "=" and not re.fullmatch(r"-?\d+", valor_min):
+                raise ErrorFiltro(f"El valor de {nombre} debe ser un número o X (has puesto '{valor}').")
+            elif operador == "=":
+                # Igual que antes: comparación como texto del valor guardado
+                cumple = (lambda c, campo=campo, v=valor_min: str(c.get(campo, "")) == v)
+            else:
+                if not re.fullmatch(r"-?\d+", valor_min):
+                    raise ErrorFiltro(f"Para usar {simbolo} en {nombre} el valor debe ser un número (has puesto '{valor}').")
+                numero = int(valor_min)
+                # Solo cartas con ese valor numérico; las de valor X (-1) no se comparan
+                cumple = (lambda c, campo=campo, n=numero, op=operador:
+                          isinstance(c.get(campo), int) and not isinstance(c.get(campo), bool)
+                          and c.get(campo) != VALOR_X and _comparar(op, c.get(campo), n))
+            descripcion.append(f"{nombre} {simbolo} {valor.strip()}")
+        condiciones.append(cumple)
+    return condiciones, descripcion
+
+
+def filtrar_cartas(texto_filtros: str) -> tuple[list[dict], str]:
+    """Aplica los filtros de /buscar a todas las cartas. Lanza ErrorFiltro si están mal escritos."""
+    condiciones, descripcion = construir_condiciones(parsear_filtros(texto_filtros))
+    cartas = [carta for carta in CARTAS if all(cumple(carta) for cumple in condiciones)]
+    return cartas, ", ".join(descripcion)
+
+
+def nombre_para_lista(carta: dict) -> str:
+    """Nombre de la carta; las reimpresiones (sin nombre propio) usan el de su original."""
+    if carta.get("name"):
+        return carta["name"]
+    original = cartas_por_codigo.get(carta.get("duplicate_of", ""), {})
+    return original.get("name", "?")
+
+
+def render_pagina_busqueda(token: str, busqueda: dict, pagina: int):
+    """Texto HTML y botones de una página de resultados de /buscar."""
+    codigos = busqueda["codigos"]
+    total_paginas = max(1, -(-len(codigos) // CARTAS_POR_PAGINA))
+    pagina = min(max(1, pagina), total_paginas)
+    inicio = (pagina - 1) * CARTAS_POR_PAGINA
+
+    texto = (f"Cartas encontradas por la búsqueda '{html.escape(busqueda['descripcion'], quote=False)}': "
+             f"{len(codigos)}\n")
+    if total_paginas > 1:
+        texto += f"Página {pagina}/{total_paginas}\n"
+    for codigo in codigos[inicio:inicio + CARTAS_POR_PAGINA]:
+        carta = cartas_por_codigo.get(codigo)
+        if carta is None:  # desapareció tras una recarga en caliente
+            continue
+        texto += f"- <b>{html.escape(nombre_para_lista(carta), quote=False)}</b> ({codigo})\n"
+
+    if total_paginas == 1:
+        return texto, None
+    botones = []
+    if pagina > 1:
+        botones.append(InlineKeyboardButton("◀ Anterior", callback_data=f"buscar:{token}:{pagina - 1}"))
+    botones.append(InlineKeyboardButton(f"{pagina}/{total_paginas}", callback_data="buscar:nada"))
+    if pagina < total_paginas:
+        botones.append(InlineKeyboardButton("Siguiente ▶", callback_data=f"buscar:{token}:{pagina + 1}"))
+    return texto, InlineKeyboardMarkup([botones])
+
+
 async def buscar_cartas_por_filtro(update: Update, context: CallbackContext) -> None:
     """Maneja el comando /buscar con filtros como tipo, aspecto, coste, etc."""
     parametros = update.message.text.strip().split(maxsplit=1)
     if len(parametros) < 2:
-        msg = await update.message.reply_text("Debes proporcionar al menos un filtro de búsqueda.", parse_mode="Markdown", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
+        await responder_temporal(update, AYUDA_BUSCAR, 30)
         return
 
-    filtros_texto = parametros[1]
-    filtros = {}
-    for parametro in filtros_texto.split(","):
-        clave_valor = parametro.strip().split("=", 1)
-        if len(clave_valor) == 2:
-            filtros[clave_valor[0].strip().lower()] = clave_valor[1].strip().lower()
-
-    if not filtros:
-        msg = await update.message.reply_text("No se encontraron filtros válidos.", parse_mode="Markdown", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
+    try:
+        cartas_filtradas, descripcion = filtrar_cartas(parametros[1])
+    except ErrorFiltro as e:
+        await responder_temporal(update, f"{e}\n\n{AYUDA_BUSCAR}", 30)
         return
-
-    cartas_filtradas = [carta for carta in CARTAS if cumple_filtros(carta, filtros)]
 
     if not cartas_filtradas:
-        msg = await update.message.reply_text("No se encontraron cartas con los filtros proporcionados.", parse_mode="Markdown", )
-        asyncio.create_task(auto_delete_message(msg, 10))
-        await update.message.delete()
+        await responder_temporal(update, f"No se encontraron cartas con los filtros: {descripcion}")
         return
 
-    filtros_html = html.escape(", ".join(f"{k}={v}" for k, v in filtros.items()), quote=False)
-    mensaje = f"Cartas encontradas por la búsqueda '{filtros_html}':\n"
-    for carta in cartas_filtradas[:10]:
-        mensaje += f"- <b>{html.escape(carta.get('name', ''), quote=False)}</b> ({carta['code']})\n"
-    if len(cartas_filtradas) > 10:
-        mensaje += f"\nSe encontraron {len(cartas_filtradas)} cartas. Usa filtros más específicos."
-
-    msg = await update.message.reply_text(mensaje, parse_mode=ParseMode.HTML)
-    asyncio.create_task(auto_delete_message(msg, 40))
-    await update.message.delete()
+    token = secrets.token_hex(4)
+    busqueda = {"descripcion": descripcion, "codigos": [c["code"] for c in cartas_filtradas]}
+    BUSQUEDAS_RECIENTES[token] = busqueda
+    texto, teclado = render_pagina_busqueda(token, busqueda, 1)
+    msg = await update.message.reply_text(texto, parse_mode=ParseMode.HTML, reply_markup=teclado)
+    segundos = SEGUNDOS_BUSQUEDA_PAGINADA if teclado else SEGUNDOS_BUSQUEDA_UNA_PAGINA
+    asyncio.create_task(auto_delete_message(msg, segundos))
+    await borrar_comando(update)
 
 
-def cumple_filtros(carta, filtros):
-    """Evalúa si una carta cumple con todos los filtros proporcionados."""
-    for clave, valor in filtros.items():
-        if clave == "tipo" and trad_tipos.get(carta.get("type_code", ''), '').lower() != valor:
-            return False
-        elif clave == "coste" and str(carta.get("cost", '')) != str(valor):
-            return False
-        elif clave == "atq" and str(carta.get("attack", '')) != str(valor):
-            return False
-        elif clave == "int" and str(carta.get("thwart", '')) != str(valor):
-            return False
-        elif clave == "def" and str(carta.get("defense", '')) != str(valor):
-            return False
-        elif clave == "vida" and str(carta.get("health", '')) != str(valor):
-            return False
-        elif clave == "aspecto" and trad_aspecto.get(carta.get("faction_code", ''), '').lower() != valor:
-            return False
-        elif clave == "set" and trad_sets.get(carta.get("set_code", ''), '').lower() != valor:
-            return False
-        elif clave == "pack" and trad_packs.get(carta.get("pack_code", ''), '').lower() != valor:
-            return False
-        elif clave == "rasgo":
-            rasgos = [r.strip().lower().rstrip(".") for r in carta.get("traits", "").split(". ")]
-            if valor not in rasgos:
-                return False
-    return True
+async def paginar_busqueda(update: Update, context: CallbackContext) -> None:
+    """Botones ◀ / ▶ de los resultados de /buscar."""
+    query = update.callback_query
+    partes = (query.data or "").split(":")
+    if len(partes) != 3 or not partes[2].isdigit():
+        await query.answer()  # botón del número de página: no hace nada
+        return
+    _, token, pagina = partes
+    busqueda = BUSQUEDAS_RECIENTES.get(token)
+    if busqueda is None:
+        await query.answer("Esta búsqueda ha caducado. Vuelve a lanzar /buscar.", show_alert=True)
+        return
+    await query.answer()
+    texto, teclado = render_pagina_busqueda(token, busqueda, int(pagina))
+    try:
+        await query.edit_message_text(texto, parse_mode=ParseMode.HTML, reply_markup=teclado)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():  # doble pulsación rápida: se ignora
+            raise
 
 
 # ===================================
@@ -1056,15 +1286,21 @@ def main():
     if not TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN no esta configurado (variable de entorno o .env).")
     application = Application.builder().token(TOKEN).build()
-    application.add_handler(CommandHandler("ayuda", ayuda))
-    application.add_handler(CommandHandler("mi_id", mi_id))
-    application.add_handler(CommandHandler("buscar", buscar_cartas_por_filtro))
-    application.add_handler(CommandHandler("actualizar", actualizar_servidor))
-    application.add_handler(CommandHandler("check_update", check_actualizacion))
-    application.add_handler(CommandHandler("estado_update", estado_actualizacion))
-    application.add_handler(CommandHandler("reprocesar", reprocesar))
-    application.add_handler(CommandHandler("fallidas", fallidas))
-    application.add_handler(CommandHandler("verificar_imagenes", verificar_imagenes))
+    comandos = {
+        "ayuda": ayuda,
+        "mi_id": mi_id,
+        "buscar": buscar_cartas_por_filtro,
+        "actualizar": actualizar_servidor,
+        "check_update": check_actualizacion,
+        "estado_update": estado_actualizacion,
+        "reprocesar": reprocesar,
+        "fallidas": fallidas,
+        "verificar_imagenes": verificar_imagenes,
+    }
+    for nombre, funcion in comandos.items():
+        # Solo mensajes nuevos: al editar un mensaje con un comando, update.message es None
+        application.add_handler(CommandHandler(nombre, funcion, filters=filters.UpdateType.MESSAGE))
+    application.add_handler(CallbackQueryHandler(paginar_busqueda, pattern=r"^buscar:"))
     application.add_handler(InlineQueryHandler(inline_query_handler))
     application.add_error_handler(error_handler)
     application.run_polling()

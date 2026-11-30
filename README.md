@@ -25,6 +25,7 @@ A Telegram **inline bot** that lets Marvel Champions LCG players search [MarvelC
 - [Project layout](#project-layout)
 - [Setup](#setup)
 - [Running](#running)
+- [Tests](#tests)
 - [Tech stack](#tech-stack)
 - [Highlights](#highlights)
 - [License](#license)
@@ -32,7 +33,8 @@ A Telegram **inline bot** that lets Marvel Champions LCG players search [MarvelC
 ## What it does
 
 - **Inline card search** with fuzzy, accent/case-insensitive matching (`rapidfuzz`) — typo-tolerant, matches by full or partial name, including secondary card names.
-- **Filtered search** via `/buscar` across type, faction, trait, pack, set and stats (cost, INT, ATK, DEF, HP).
+- **Filtered search** via `/buscar` across type, faction, trait, pack, set and stats (cost, INT, ATK, DEF, HP) — accent/case-insensitive, with ranges (`coste<=2`) and paginated results with buttons.
+- **Image maintenance** for admins: history of failing images, re-processing of specific cards and verification of already uploaded images.
 - **Watermarked card images**, uploaded once to Telegram and cached by `file_id` — repeated lookups reuse the cached upload instead of re-sending the image.
 - **Hot data updates**: an admin-only `/actualizar` command pulls fresh card/translation data from two external repositories and reloads it into the running process, no restart needed. See [Architecture](#architecture) for how that pipeline works.
 
@@ -41,14 +43,19 @@ A Telegram **inline bot** that lets Marvel Champions LCG players search [MarvelC
 | Command | Who | Description |
 |---|---|---|
 | `@InfoCartas_bot <name or code>` | Anyone | Inline query — live dropdown of matching cards as you type, from any chat |
-| `/buscar filtro=valor, ...` | Anyone | Filtered search, e.g. `/buscar set=SP//dr, tipo=evento, coste=2` |
+| `/buscar filtro=valor, ...` | Anyone | Filtered search, e.g. `/buscar tipo=aliado, aspecto=justicia, coste<=2`. Without filters it shows the help |
 | `/ayuda` | Anyone | Shows the command list |
 | `/mi_id` | Anyone | Shows your Telegram user ID (useful to add yourself as admin) |
-| `/actualizar` | Admin | Pulls fresh data from the external repos and hot-reloads it, no restart |
+| `/actualizar` | Admin | Pulls fresh data from the external repos and hot-reloads it, no restart. Reports new cards and image problems |
 | `/check_update` | Admin | Checks for pending remote changes without applying them |
 | `/estado_update` | Admin | Reports whether a hot update is currently running |
+| `/fallidas` | Admin | Lists cards whose image keeps failing (with the last error) |
+| `/reprocesar <codes>` | Admin | Re-generates and re-uploads the image of those cards |
+| `/verificar_imagenes [codes]` | Admin | Checks with Telegram that stored images still work |
 
-Admins are configured via the `BOT_ADMIN_IDS` env var and/or `bot/admin_ids.txt` (see [`.env.example`](.env.example)).
+Admins are configured via the `BOT_ADMIN_IDS` env var and/or `bot/admin_ids.txt` (see [`.env.example`](.env.example)). Admins get a private message when the bot hits an error (they must have opened a chat with the bot first).
+
+Optionally, with `TELEGRAM_NEWS_CHAT_ID` the bot announces new cards in that channel or group after each `/actualizar`. Image details in [docs/failed-cards-tracking.md](docs/failed-cards-tracking.md) (Spanish).
 
 ## Architecture
 
@@ -66,10 +73,13 @@ bot/                    Live Telegram bot
 │   ├── marca_agua_v2.py         Watermarks card images
 │   └── telegram_imagenes.py     Uploads images to Telegram, caches file_ids
 └── live_update/
-    └── soft_updater.py Hot in-place update: git pull + rebuild + reload, no restart
+    ├── soft_updater.py         Hot in-place update: git pull + rebuild + reload, no restart
+    └── historial_imagenes.py   History of failing card images (failed_cards.json)
 
 pipeline/                Offline data-prep pipeline (builds bot/data/marvelcdb_spanish.json
                          from the two external repos — see ARCHITECTURE.md)
+
+tests/                   Automated tests (unittest, no Telegram connection)
 
 docs/                    Additional documentation
 ```
@@ -89,6 +99,14 @@ cp .env.example .env   # fill in TELEGRAM_BOT_TOKEN and BOT_ADMIN_IDS
 cd bot
 python main.py
 ```
+
+## Tests
+
+```bash
+python -m unittest discover tests
+```
+
+Run them from the repo root; they never connect to Telegram (they use fake objects). Besides the code, they check the data in `bot/data/`: if they fail right after an `/actualizar`, most likely the upstream data brought something odd, such as a card whose text can't be displayed.
 
 ## Tech stack
 

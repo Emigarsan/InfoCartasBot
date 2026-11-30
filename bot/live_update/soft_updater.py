@@ -1,3 +1,4 @@
+import json
 import os
 import queue
 import subprocess
@@ -14,6 +15,8 @@ from live_update import historial_imagenes
 
 CONFIG_FILES_TO_COPY = ["factions.json", "sets.json", "types.json", "packs.json"]
 BACKUP_KEEP_DEFAULT = 4
+# Carpeta (dentro de bot/data) donde marca_agua_v2.py deja los PNG hasta subirlos
+CARPETA_IMAGENES_TEMPORALES = "imagenes_con_marca"
 FREAKMOD_CONFIG_RELATIVE_DIR = Path("translations") / "es"
 
 # Si un paso en streaming (generacion de imagenes) no produce ninguna linea de
@@ -469,7 +472,40 @@ def _run_generation_scripts(workspace_dir: Path, log_dir: Path) -> Tuple[bool, s
     return True, "Scripts de generación ejecutados correctamente"
 
 
+def _error_json(path: Path, origen: str) -> Optional[str]:
+    """Devuelve None si el archivo es un JSON válido, o un mensaje de error claro.
+
+    El mensaje dice qué archivo es, de qué repositorio viene, en qué línea y
+    columna está el fallo y cuál es esa línea, para poder corregirlo en el origen.
+    """
+    try:
+        texto = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"No se pudo leer {path.name} ({origen}): {exc}"
+    try:
+        json.loads(texto)
+    except json.JSONDecodeError as exc:
+        lineas = texto.splitlines()
+        # Si el fallo está al principio de una línea (p. ej. una coma de más
+        # antes de '}'), la culpable suele ser la línea anterior: se muestran ambas.
+        contexto = []
+        for numero in (exc.lineno - 1, exc.lineno):
+            if 1 <= numero <= len(lineas):
+                contexto.append(f"  {numero}: {lineas[numero - 1].strip()}")
+        return (
+            f"JSON inválido en {path.name} ({origen}), línea {exc.lineno}, columna {exc.colno}: {exc.msg}\n"
+            + "\n".join(contexto)
+        )
+    return None
+
+
 def _copy_generated_files(workspace_dir: Path, log_dir: Path) -> Tuple[bool, str]:
+    """Copia el JSON de cartas y las traducciones a bot/data.
+
+    Antes de copiar nada se comprueba que todos los archivos son JSON válidos: si
+    alguno no lo es, se informa del error y no se toca bot/data, para que el bot
+    no se quede con un archivo ilegible (con el que además no podría arrancar).
+    """
     pipeline_dir = workspace_dir / "pipeline"
     data_dir = workspace_dir / "bot" / "data"
     copy_log = log_dir / "05_copiado_archivos.log"
@@ -479,27 +515,42 @@ def _copy_generated_files(workspace_dir: Path, log_dir: Path) -> Tuple[bool, str
     target_json = data_dir / "marvelcdb_spanish.json"
     if not source_json.exists():
         return False, f"No existe archivo generado: {source_json}"
-    shutil.copy2(source_json, target_json)
-    copied_files.append(f"{source_json} -> {target_json}")
 
     preferred_config_dir = workspace_dir / "freakmod" / FREAKMOD_CONFIG_RELATIVE_DIR
     fallback_config_dir = pipeline_dir / "marvelsdb-json-data" / "translations" / "es"
 
     if preferred_config_dir.exists():
         source_config_dir = preferred_config_dir
+        origen_config = "repositorio de traducciones Freakmod, translations/es"
     elif fallback_config_dir.exists():
         source_config_dir = fallback_config_dir
+        origen_config = "marvelsdb-json-data, translations/es"
     else:
         return False, (
             "No existe directorio de configuración en Freakmod ni en marvelsdb-json-data: "
             f"{preferred_config_dir} | {fallback_config_dir}"
         )
 
+    # 1) Comprobar todos los archivos antes de copiar nada
+    archivos = [(source_json, target_json, "generado por el pipeline")]
     for file_name in CONFIG_FILES_TO_COPY:
         source = source_config_dir / file_name
-        target = data_dir / file_name
         if not source.exists():
             return False, f"Falta archivo de configuración: {source}"
+        archivos.append((source, data_dir / file_name, origen_config))
+
+    errores = [error for source, _, origen in archivos if (error := _error_json(source, origen))]
+    if errores:
+        detalle = (
+            "\n\n".join(errores)
+            + "\n\nHay que corregirlo en el repositorio de origen. No se ha copiado nada a bot/data: "
+            "el bot sigue con los datos anteriores."
+        )
+        _write_step_log(copy_log, detalle + "\n")
+        return False, detalle
+
+    # 2) Copiar
+    for source, target, _ in archivos:
         shutil.copy2(source, target)
         copied_files.append(f"{source} -> {target}")
 
@@ -538,6 +589,45 @@ def _run_image_pipeline(
     vez de esperar en silencio hasta el timeout total (que puede ser de horas).
     """
     data_dir = workspace_dir / "bot" / "data"
+    try:
+        return _run_image_scripts(data_dir, log_dir, progress_log, progress_callback, codigos)
+    finally:
+        # imagenes_con_marca/ es temporal: el bot solo usa el file_id de Telegram.
+        # Se vacía siempre, también si algo falla; lo que no se llegó a subir no
+        # tiene file_id y se vuelve a generar en la próxima actualización.
+        detalle = _limpiar_imagenes_temporales(data_dir)
+        _write_step_log(log_dir / "08_limpieza_imagenes.log", detalle + "\n")
+
+
+def _limpiar_imagenes_temporales(data_dir: Path) -> str:
+    """Borra los PNG que queden en imagenes_con_marca/ (y la carpeta si queda vacía)."""
+    carpeta = data_dir / CARPETA_IMAGENES_TEMPORALES
+    if not carpeta.is_dir():
+        return "No hay carpeta de imagenes temporales"
+    borrados, errores = 0, []
+    for png in carpeta.glob("*.png"):
+        try:
+            png.unlink()
+            borrados += 1
+        except OSError as exc:
+            errores.append(f"{png.name}: {exc}")
+    try:
+        carpeta.rmdir()  # solo funciona si está vacía; si hay otra cosa, se deja
+    except OSError:
+        pass
+    detalle = f"PNG temporales borrados: {borrados}"
+    if errores:
+        detalle += "\nNo se pudieron borrar:\n" + "\n".join(errores)
+    return detalle
+
+
+def _run_image_scripts(
+    data_dir: Path,
+    log_dir: Path,
+    progress_log: Optional[List[Dict[str, object]]],
+    progress_callback: Optional[Callable[[Dict[str, object]], None]],
+    codigos: Optional[List[str]],
+) -> Tuple[bool, str]:
     log_marca = log_dir / "06_marca_agua.log"
     log_upload = log_dir / "07_telegram_imagenes.log"
     progress_log = progress_log if progress_log is not None else []
@@ -787,7 +877,7 @@ def _borrar_pngs(data_dir: Path, codigos: List[str]) -> List[str]:
     si la nueva descarga falla. Devuelve los códigos cuyo PNG se borró."""
     borrados = []
     for codigo in codigos:
-        png = data_dir / "imagenes_con_marca" / f"{codigo}.png"
+        png = data_dir / CARPETA_IMAGENES_TEMPORALES / f"{codigo}.png"
         if png.exists():
             png.unlink()
             borrados.append(codigo)

@@ -60,6 +60,25 @@ async def main():
     count = 0  # contador de nuevas imágenes procesadas
     fallidas = []  # imágenes que se saltaron por atasco/error
     hist = historial.cargar()
+    # PNG ya subidos cuyo file_id aún no está escrito en disco. Se borran justo
+    # después de guardar la caché: así, si el proceso muere antes, como mucho se
+    # vuelve a generar la imagen, pero nunca se pierde un file_id con su PNG.
+    subidas_sin_guardar = []
+
+    def guardar_cache():
+        # Escritura atómica: si el disco se llena a mitad, la caché anterior queda
+        # intacta y, como se lanza la excepción, tampoco se borra ningún PNG.
+        temporal = CACHE_FILE.with_name(CACHE_FILE.name + ".tmp")
+        with open(temporal, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, ensure_ascii=False)
+        os.replace(temporal, CACHE_FILE)
+        # La carpeta es temporal: con el file_id guardado, el PNG ya no hace falta
+        for ruta in subidas_sin_guardar:
+            try:
+                ruta.unlink()
+            except OSError as e:
+                log(f"Aviso: no se pudo borrar {ruta.name}: {e}")
+        subidas_sin_guardar.clear()
 
     def registrar_fallo_subida(code, error):
         historial.registrar_fallo(hist, code, historial.ERROR_SUBIDA, error)
@@ -104,6 +123,7 @@ async def main():
 
         file_id = msg.photo[-1].file_id
         cache[code] = file_id
+        subidas_sin_guardar.append(img_path)
         if historial.registrar_exito(hist, code):
             try:
                 historial.guardar(hist)
@@ -184,20 +204,17 @@ async def main():
             # Guardado intermedio cada BATCH_SAVE
             if count % BATCH_SAVE == 0:
                 log(f"Guardando cache parcial tras {count} imagenes...")
-                with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(cache, f, indent=2, ensure_ascii=False)
+                guardar_cache()
 
     except Exception as e:
         # Capturamos cualquier error inesperado fuera del bucle y volcamos lo subido hasta ahora
         log(f"\nError inesperado: {e}")
         log("Guardando cache parcial antes de salir...")
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(cache, f, indent=2, ensure_ascii=False)
+        guardar_cache()
         sys.exit(1)
 
     # Guardado final
-    with open(CACHE_FILE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, indent=2, ensure_ascii=False)
+    guardar_cache()
 
     total_transcurrido = time.monotonic() - inicio
     log(f"Hecho en {total_transcurrido:.0f}s. Ahora hay {len(cache)} imagenes cacheadas.")

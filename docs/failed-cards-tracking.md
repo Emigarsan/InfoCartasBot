@@ -59,3 +59,12 @@ python telegram_imagenes.py 50039    # sube esa y sustituye su file_id
 ```
 
 `telegram_imagenes.py` necesita las variables `TELEGRAM_BOT_TOKEN` y `TELEGRAM_UPLOAD_CHAT_ID`.
+
+## Imágenes temporales
+
+`marca_agua_v2.py` deja los PNG en `bot/data/imagenes_con_marca/` solo hasta que se suben. El bot no usa esos archivos: envía las cartas con el `file_id`, que vive en los servidores de Telegram.
+
+- `telegram_imagenes.py` borra cada PNG en cuanto su `file_id` queda guardado en `IC_file_id_cache.json`.
+- Al terminar `/actualizar` o `/reprocesar`, haya ido bien o mal, se borran los PNG que queden (los que no se pudieron subir) y la carpeta. Esas cartas no tienen `file_id` y se vuelven a generar en la próxima actualización.
+
+Mientras dura la actualización, la carpeta llega a ocupar unos 1,1 MB por cada carta pendiente.
